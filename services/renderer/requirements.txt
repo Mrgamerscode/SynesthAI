@@ -1,0 +1,7 @@
+redis
+pydantic
+numpy
+opencv-python-headless
+colour-science
+glitch-this
+Pillow

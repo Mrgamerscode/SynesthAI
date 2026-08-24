@@ -1,0 +1,6 @@
+opencv-python-headless
+scenedetect[opencv]
+numpy
+Pillow
+redis
+pydantic

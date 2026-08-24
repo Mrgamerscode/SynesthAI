@@ -1,0 +1,644 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SynesthAI</title>
+<style>
+  :root {
+    --bg: #0d0d0f;
+    --panel: #16161a;
+    --border: #2a2a32;
+    --accent: #7c5cbf;
+    --accent2: #bf5c8a;
+    --text: #e8e6f0;
+    --muted: #6b6880;
+    --success: #4caf72;
+    --danger: #cf4f4f;
+    --tag-high: #e05555;
+    --tag-anchor: #d4a017;
+    --tag-est: #4a90d9;
+    --tag-combat: #e0873a;
+    --tag-avoid: #666;
+    --tag-cut: #5cbf7c;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: 'Segoe UI', system-ui, sans-serif; font-size: 14px; }
+  
+  .app { max-width: 960px; margin: 0 auto; padding: 24px 16px 80px; }
+  
+  h1 { font-size: 28px; font-weight: 700; letter-spacing: -0.5px; margin-bottom: 4px;
+    background: linear-gradient(90deg, var(--accent), var(--accent2)); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .subtitle { color: var(--muted); margin-bottom: 32px; font-size: 13px; }
+  
+  .section { background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 20px; margin-bottom: 16px; }
+  .section-title { font-size: 12px; font-weight: 600; text-transform: uppercase;
+    letter-spacing: 1px; color: var(--accent); margin-bottom: 14px; display: flex;
+    align-items: center; gap: 8px; }
+  .section-title svg { width: 14px; height: 14px; }
+  
+  /* Drop zones */
+  .drop-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .drop-zone { border: 2px dashed var(--border); border-radius: 8px; padding: 28px 16px;
+    text-align: center; cursor: pointer; transition: border-color .2s, background .2s;
+    position: relative; overflow: hidden; }
+  .drop-zone:hover, .drop-zone.drag-over { border-color: var(--accent); background: rgba(124,92,191,.06); }
+  .drop-zone input[type=file] { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+  .drop-icon { font-size: 28px; margin-bottom: 8px; }
+  .drop-label { font-size: 13px; color: var(--muted); }
+  .file-list { margin-top: 10px; text-align: left; }
+  .file-chip { display: inline-flex; align-items: center; gap: 6px; background: rgba(124,92,191,.15);
+    border: 1px solid var(--accent); border-radius: 20px; padding: 3px 10px 3px 8px;
+    font-size: 12px; margin: 3px; }
+  .file-chip button { background: none; border: none; color: var(--muted); cursor: pointer;
+    font-size: 14px; line-height: 1; padding: 0; }
+  
+  /* Prompt */
+  textarea { width: 100%; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 8px; color: var(--text); padding: 12px; font-family: inherit;
+    font-size: 13px; resize: vertical; min-height: 100px; transition: border-color .2s; }
+  textarea:focus { outline: none; border-color: var(--accent); }
+  
+  /* Controls grid */
+  .controls-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .ctrl-group label { display: block; font-size: 11px; font-weight: 600; text-transform: uppercase;
+    letter-spacing: .8px; color: var(--muted); margin-bottom: 6px; }
+  .ctrl-group select, .ctrl-group input[type=range] { width: 100%; }
+  select { background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+    color: var(--text); padding: 8px 10px; font-size: 13px; cursor: pointer; }
+  select:focus { outline: none; border-color: var(--accent); }
+  
+  .slider-wrap { display: flex; align-items: center; gap: 10px; }
+  input[type=range] { flex: 1; accent-color: var(--accent); }
+  .slider-val { font-size: 12px; color: var(--accent); font-weight: 600; min-width: 36px; text-align: right; }
+  
+  /* VFX checkboxes */
+  .vfx-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .vfx-group-label { grid-column: 1/-1; font-size: 10px; font-weight: 700; letter-spacing: 1px;
+    text-transform: uppercase; color: var(--muted); padding-top: 4px; }
+  .check-item { display: flex; align-items: center; gap: 7px; font-size: 12px; cursor: pointer; }
+  .check-item input[type=checkbox] { accent-color: var(--accent); width: 14px; height: 14px; cursor: pointer; }
+  
+  /* ---- CLIP MARKERS ---- */
+  #markers-panel { display: none; }
+  
+  .clip-marker-card { background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 14px; margin-bottom: 12px; }
+  .clip-marker-card h4 { font-size: 12px; color: var(--text); margin-bottom: 10px;
+    display: flex; align-items: center; gap: 8px; }
+  .clip-marker-card h4 .filename { color: var(--accent); font-weight: 600; 
+    max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  
+  .video-player-row { display: flex; gap: 12px; align-items: flex-start; }
+  .video-player-row video { width: 240px; height: 135px; background: #000; border-radius: 6px;
+    border: 1px solid var(--border); flex-shrink: 0; }
+  
+  .timeline-area { flex: 1; }
+  .timestamp-display { font-size: 11px; color: var(--muted); margin-bottom: 6px; }
+  
+  .timeline-track { position: relative; height: 36px; background: #1e1e26;
+    border-radius: 4px; cursor: crosshair; overflow: hidden;
+    border: 1px solid var(--border); }
+  .timeline-track .progress-bar { position: absolute; top: 0; left: 0; height: 100%;
+    background: rgba(124,92,191,.2); pointer-events: none; }
+  .timeline-track .marker-pin { position: absolute; top: 0; height: 100%; width: 3px;
+    transform: translateX(-50%); border-radius: 2px; cursor: pointer; transition: opacity .15s; }
+  .timeline-track .marker-pin:hover { opacity: .7; }
+  .timeline-track .marker-pin .pin-label { position: absolute; bottom: calc(100% + 4px);
+    left: 50%; transform: translateX(-50%); font-size: 9px; white-space: nowrap;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 3px;
+    padding: 2px 5px; pointer-events: none; display: none; }
+  .timeline-track .marker-pin:hover .pin-label { display: block; }
+  
+  .timeline-hint { font-size: 10px; color: var(--muted); margin-top: 5px; }
+  
+  /* Marker add form (inline) */
+  .marker-add-form { display: none; background: rgba(124,92,191,.08);
+    border: 1px solid var(--accent); border-radius: 6px; padding: 12px; margin-top: 10px; }
+  .marker-add-form.visible { display: block; }
+  .marker-form-row { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
+  .marker-form-field { display: flex; flex-direction: column; gap: 4px; }
+  .marker-form-field label { font-size: 10px; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); }
+  .marker-form-field select, .marker-form-field input[type=text], .marker-form-field input[type=number] {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 5px;
+    color: var(--text); padding: 5px 8px; font-size: 12px; }
+  .marker-timestamp-label { font-size: 12px; color: var(--accent); font-weight: 700; padding-bottom: 5px; }
+  
+  /* Marker list */
+  .marker-list { margin-top: 10px; }
+  .marker-item { display: flex; align-items: center; gap: 8px; padding: 5px 8px;
+    border-radius: 5px; font-size: 12px; margin-bottom: 4px; background: rgba(255,255,255,.03);
+    border: 1px solid transparent; }
+  .marker-item:hover { border-color: var(--border); }
+  .marker-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+  .marker-ts { font-weight: 600; color: var(--accent); min-width: 52px; }
+  .marker-tag { font-weight: 600; min-width: 90px; }
+  .marker-intensity { color: var(--muted); min-width: 60px; }
+  .marker-note { color: var(--muted); flex: 1; font-style: italic; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; }
+  .marker-del { background: none; border: none; color: var(--danger); cursor: pointer;
+    font-size: 14px; opacity: .6; padding: 0 2px; }
+  .marker-del:hover { opacity: 1; }
+  
+  /* Tag colors */
+  .tag-HIGH_POINT { color: var(--tag-high); }
+  .tag-ANCHOR     { color: var(--tag-anchor); }
+  .tag-ESTABLISHING { color: var(--tag-est); }
+  .tag-COMBAT     { color: var(--tag-combat); }
+  .tag-AVOID      { color: var(--tag-avoid); }
+  .tag-CUT_HERE   { color: var(--tag-cut); }
+  .bg-HIGH_POINT  { background: var(--tag-high); }
+  .bg-ANCHOR      { background: var(--tag-anchor); }
+  .bg-ESTABLISHING { background: var(--tag-est); }
+  .bg-COMBAT      { background: var(--tag-combat); }
+  .bg-AVOID       { background: var(--tag-avoid); }
+  .bg-CUT_HERE    { background: var(--tag-cut); }
+  
+  /* Buttons */
+  .btn { border: none; border-radius: 7px; padding: 8px 16px; font-size: 13px;
+    font-weight: 600; cursor: pointer; transition: opacity .15s, transform .1s; }
+  .btn:active { transform: scale(.97); }
+  .btn-primary { background: linear-gradient(135deg, var(--accent), var(--accent2));
+    color: #fff; padding: 14px 32px; font-size: 15px; width: 100%; border-radius: 10px; }
+  .btn-primary:hover { opacity: .9; }
+  .btn-sm { padding: 5px 12px; font-size: 12px; }
+  .btn-ghost { background: transparent; border: 1px solid var(--border); color: var(--text); }
+  .btn-ghost:hover { border-color: var(--accent); color: var(--accent); }
+  .btn-accent { background: rgba(124,92,191,.2); border: 1px solid var(--accent); color: var(--accent); }
+  .btn-accent:hover { background: rgba(124,92,191,.35); }
+  .btn-danger { background: rgba(207,79,79,.15); border: 1px solid var(--danger); color: var(--danger); }
+  
+  /* Status */
+  #status-box { display: none; border-radius: 8px; padding: 14px 16px; margin-top: 16px;
+    font-size: 13px; line-height: 1.6; }
+  #status-box.info    { background: rgba(74,144,217,.1); border: 1px solid rgba(74,144,217,.3); }
+  #status-box.success { background: rgba(76,175,114,.1); border: 1px solid rgba(76,175,114,.3); }
+  #status-box.error   { background: rgba(207,79,79,.1);  border: 1px solid rgba(207,79,79,.3); }
+  
+  .progress-row { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+  .progress-track { flex: 1; height: 4px; background: var(--border); border-radius: 2px; overflow: hidden; }
+  .progress-fill  { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2));
+    transition: width .4s; border-radius: 2px; }
+  
+  .divider { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
+</style>
+</head>
+<body>
+<div class="app">
+  <h1>SynesthAI ✦</h1>
+  <p class="subtitle">Audio-tactile synesthesia engine — AI-driven music video generation</p>
+
+  <!-- FILES -->
+  <div class="section">
+    <div class="section-title">📁 Source Files</div>
+    <div class="drop-row">
+      <div class="drop-zone" id="audio-drop" ondragover="handleDrag(event,this)" ondragleave="clearDrag(this)" ondrop="handleDrop(event,'audio')">
+        <input type="file" accept="audio/*" multiple onchange="addFiles('audio',this.files)">
+        <div class="drop-icon">🎵</div>
+        <div class="drop-label">Drop audio files here<br><small>or click to browse</small></div>
+        <div class="file-list" id="audio-list"></div>
+      </div>
+      <div class="drop-zone" id="video-drop" ondragover="handleDrag(event,this)" ondragleave="clearDrag(this)" ondrop="handleDrop(event,'video')">
+        <input type="file" accept="video/*" multiple onchange="addFiles('video',this.files)">
+        <div class="drop-icon">🎬</div>
+        <div class="drop-label">Drop video clips here<br><small>or click to browse</small></div>
+        <div class="file-list" id="video-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- CLIP MARKERS -->
+  <div class="section" id="markers-panel">
+    <div class="section-title">📍 Clip Markers
+      <span style="font-size:10px;color:var(--muted);text-transform:none;font-weight:400;letter-spacing:0;margin-left:4px">
+        — scrub clips and place intensity anchors to guide the AI edit
+      </span>
+    </div>
+    <div id="marker-cards"></div>
+    <div style="font-size:11px;color:var(--muted);margin-top:6px">
+      <b style="color:var(--tag-high)">HIGH POINT</b> — prioritize &nbsp;
+      <b style="color:var(--tag-anchor)">ANCHOR</b> — must include &nbsp;
+      <b style="color:var(--tag-est)">ESTABLISHING</b> — pose/intro &nbsp;
+      <b style="color:var(--tag-combat)">COMBAT</b> — action beat &nbsp;
+      <b style="color:var(--tag-cut)">CUT HERE</b> — suggested edit point &nbsp;
+      <b style="color:var(--tag-avoid)">AVOID</b> — skip this
+    </div>
+  </div>
+
+  <!-- PROMPT -->
+  <div class="section">
+    <div class="section-title">✏️ Creative Prompt</div>
+    <textarea id="prompt" placeholder="Describe the mood, narrative arc, character focus, or specific editorial intent. The more specific, the better the AI edit."></textarea>
+  </div>
+
+  <!-- CONTROLS -->
+  <div class="section">
+    <div class="section-title">⚙️ Edit Parameters</div>
+    <div class="controls-grid">
+      <div class="ctrl-group">
+        <label>Style Preset</label>
+        <select id="style_preset">
+          <option value="euphoric">Euphoric</option>
+          <option value="grimdark">Grimdark</option>
+          <option value="ethereal">Ethereal</option>
+          <option value="frenetic">Frenetic</option>
+          <option value="cinematic">Cinematic</option>
+        </select>
+      </div>
+      <div class="ctrl-group">
+        <label>Cut Density</label>
+        <select id="cut_density">
+          <option value="sparse">Sparse</option>
+          <option value="moderate" selected>Moderate</option>
+          <option value="dense">Dense</option>
+          <option value="frantic">Frantic</option>
+        </select>
+      </div>
+      <div class="ctrl-group">
+        <label>Chaos Factor — <span id="chaos-val">0.5</span></label>
+        <div class="slider-wrap">
+          <input type="range" id="chaos_factor" min="0" max="1" step="0.05" value="0.5" oninput="document.getElementById('chaos-val').textContent=this.value">
+        </div>
+      </div>
+      <div class="ctrl-group">
+        <label>Effect Intensity — <span id="effect-val">0.7</span></label>
+        <div class="slider-wrap">
+          <input type="range" id="effect_intensity" min="0" max="1" step="0.05" value="0.7" oninput="document.getElementById('effect-val').textContent=this.value">
+        </div>
+      </div>
+      <div class="ctrl-group">
+        <label>Linearity — <span id="linearity-val">75</span>%</label>
+        <div class="slider-wrap">
+          <input type="range" id="linearity" min="0" max="100" step="5" value="75" oninput="document.getElementById('linearity-val').textContent=this.value">
+        </div>
+      </div>
+      <div class="ctrl-group">
+        <label>Target Duration (sec)</label>
+        <select id="target_duration">
+          <option value="60">1 min</option>
+          <option value="120">2 min</option>
+          <option value="180">3 min</option>
+          <option value="240" selected>4 min</option>
+          <option value="300">5 min</option>
+          <option value="0">Full song</option>
+        </select>
+      </div>
+      <div class="ctrl-group">
+        <label>Transition Style</label>
+        <select id="transition_style">
+          <option value="cut">Cut</option>
+          <option value="dissolve" selected>Dissolve</option>
+          <option value="fadeblack">Fade to Black</option>
+          <option value="fadewhite">Fade to White</option>
+          <option value="pixelize">Pixelize</option>
+          <option value="radial">Radial</option>
+          <option value="wipeleft">Wipe Left</option>
+          <option value="wiperight">Wipe Right</option>
+          <option value="zoomin">Zoom In</option>
+          <option value="distance">Distance</option>
+        </select>
+      </div>
+      <div class="ctrl-group">
+        <label>Output Resolution</label>
+        <select id="resolution">
+          <option value="1280x720">720p</option>
+          <option value="1920x1080" selected>1080p</option>
+          <option value="3840x2160">4K</option>
+        </select>
+      </div>
+    </div>
+  </div>
+
+  <!-- VFX -->
+  <div class="section">
+    <div class="section-title">🎨 VFX Pack</div>
+    <div class="vfx-grid">
+      <div class="vfx-group-label">Color Grades</div>
+      <label class="check-item"><input type="checkbox" value="lut_orange_teal" class="vfx-check"> Orange &amp; Teal</label>
+      <label class="check-item"><input type="checkbox" value="contrast_crush" class="vfx-check"> Contrast Crush</label>
+      <label class="check-item"><input type="checkbox" value="lut_horror" class="vfx-check"> Horror LUT</label>
+      <div class="vfx-group-label">Atmosphere</div>
+      <label class="check-item"><input type="checkbox" value="vignette" class="vfx-check"> Vignette</label>
+      <label class="check-item"><input type="checkbox" value="bloom" class="vfx-check"> Bloom</label>
+      <label class="check-item"><input type="checkbox" value="halation" class="vfx-check"> Halation</label>
+      <div class="vfx-group-label">Digital / Glitch</div>
+      <label class="check-item"><input type="checkbox" value="chromatic_aberration" class="vfx-check"> Chromatic Aberration</label>
+      <label class="check-item"><input type="checkbox" value="glitch" class="vfx-check"> Glitch</label>
+      <label class="check-item"><input type="checkbox" value="scan_lines" class="vfx-check"> Scan Lines</label>
+    </div>
+  </div>
+
+  <!-- SUBMIT -->
+  <button class="btn btn-primary" onclick="submitJob()">✦ Generate Edit</button>
+
+  <div id="status-box"></div>
+</div>
+
+<script>
+// ─── State ───────────────────────────────────────────────────────────────────
+const audioFiles = [];
+const videoFiles = [];
+const markerData = {};        // { filename -> [{timestamp,duration,tag,intensity,note}] }
+const markerFormState = {};   // { filename -> {pendingTs} }
+
+// ─── File Handling ────────────────────────────────────────────────────────────
+function handleDrag(e, el) { e.preventDefault(); el.classList.add('drag-over'); }
+function clearDrag(el) { el.classList.remove('drag-over'); }
+function handleDrop(e, type) {
+  e.preventDefault();
+  clearDrag(document.getElementById(type + '-drop'));
+  addFiles(type, e.dataTransfer.files);
+}
+
+function addFiles(type, files) {
+  const arr = type === 'audio' ? audioFiles : videoFiles;
+  Array.from(files).forEach(f => {
+    if (!arr.find(x => x.name === f.name)) {
+      arr.push(f);
+      if (type === 'video') addMarkerCard(f);
+    }
+  });
+  renderFileList(type);
+}
+
+function removeFile(type, name) {
+  const arr = type === 'audio' ? audioFiles : videoFiles;
+  const idx = arr.findIndex(f => f.name === name);
+  if (idx !== -1) arr.splice(idx, 1);
+  if (type === 'video') removeMarkerCard(name);
+  renderFileList(type);
+}
+
+function renderFileList(type) {
+  const arr = type === 'audio' ? audioFiles : videoFiles;
+  const el = document.getElementById(type + '-list');
+  el.innerHTML = arr.map(f => `
+    <div class="file-chip">
+      ${type === 'audio' ? '🎵' : '🎬'} ${f.name.length > 22 ? f.name.slice(0,22)+'…' : f.name}
+      <button onclick="removeFile('${type}','${f.name}')" title="Remove">✕</button>
+    </div>`).join('');
+}
+
+// ─── Marker Panel ─────────────────────────────────────────────────────────────
+const TAG_COLORS = {
+  HIGH_POINT: 'var(--tag-high)', ANCHOR: 'var(--tag-anchor)',
+  ESTABLISHING: 'var(--tag-est)', COMBAT: 'var(--tag-combat)',
+  AVOID: 'var(--tag-avoid)', CUT_HERE: 'var(--tag-cut)'
+};
+
+function addMarkerCard(file) {
+  markerData[file.name] = markerData[file.name] || [];
+  markerFormState[file.name] = { pendingTs: null };
+  const panel = document.getElementById('markers-panel');
+  panel.style.display = 'block';
+  const container = document.getElementById('marker-cards');
+  const cardId = 'mc-' + file.name.replace(/[^a-z0-9]/gi, '_');
+  if (document.getElementById(cardId)) return;
+  const objUrl = URL.createObjectURL(file);
+
+  const card = document.createElement('div');
+  card.className = 'clip-marker-card';
+  card.id = cardId;
+  card.innerHTML = `
+    <h4>📎 <span class="filename">${file.name}</span></h4>
+    <div class="video-player-row">
+      <video id="vid-${cardId}" src="${objUrl}" controls preload="metadata"
+        ontimeupdate="updateTimeline('${cardId}','${file.name}')"
+        style="width:240px;height:135px"></video>
+      <div class="timeline-area">
+        <div class="timestamp-display" id="ts-${cardId}">0:00.0 / —</div>
+        <div class="timeline-track" id="track-${cardId}"
+          onclick="handleTrackClick(event,'${cardId}','${file.name}')"
+          title="Click to place a marker at this position">
+          <div class="progress-bar" id="prog-${cardId}" style="width:0%"></div>
+        </div>
+        <div class="timeline-hint">Click the bar to place a marker · Play/scrub the video to navigate</div>
+        <div class="marker-add-form" id="form-${cardId}">
+          <div class="marker-timestamp-label" id="form-ts-${cardId}">@ 0:00.0</div>
+          <div class="marker-form-row">
+            <div class="marker-form-field">
+              <label>Tag</label>
+              <select id="ftag-${cardId}" onchange="updateIntensityVis('${cardId}')">
+                <option value="HIGH_POINT">🔥 HIGH POINT</option>
+                <option value="ANCHOR">⚓ ANCHOR</option>
+                <option value="ESTABLISHING">🎭 ESTABLISHING</option>
+                <option value="COMBAT">⚔️ COMBAT</option>
+                <option value="CUT_HERE">✂️ CUT HERE</option>
+                <option value="AVOID">🚫 AVOID</option>
+              </select>
+            </div>
+            <div class="marker-form-field" id="int-wrap-${cardId}">
+              <label>Intensity (1–5)</label>
+              <input type="number" id="fint-${cardId}" min="1" max="5" value="3" style="width:60px">
+            </div>
+            <div class="marker-form-field" style="flex:1">
+              <label>Note (optional)</label>
+              <input type="text" id="fnote-${cardId}" placeholder="e.g. Kazuya red eye">
+            </div>
+            <div class="marker-form-field">
+              <label>&nbsp;</label>
+              <div style="display:flex;gap:6px">
+                <button class="btn btn-sm btn-accent" onclick="confirmMarker('${cardId}','${file.name}')">Add</button>
+                <button class="btn btn-sm btn-ghost" onclick="cancelMarker('${cardId}')">Cancel</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="marker-list" id="mlist-${cardId}"></div>
+      </div>
+    </div>`;
+  container.appendChild(card);
+
+  // Load duration when metadata ready
+  document.getElementById('vid-' + cardId).addEventListener('loadedmetadata', function() {
+    updateTimeline(cardId, file.name);
+  });
+}
+
+function removeMarkerCard(filename) {
+  const cardId = 'mc-' + filename.replace(/[^a-z0-9]/gi, '_');
+  const el = document.getElementById(cardId);
+  if (el) el.remove();
+  delete markerData[filename];
+  delete markerFormState[filename];
+  if (Object.keys(markerData).length === 0)
+    document.getElementById('markers-panel').style.display = 'none';
+}
+
+function updateTimeline(cardId, filename) {
+  const vid = document.getElementById('vid-' + cardId);
+  if (!vid || !vid.duration) return;
+  const pct = (vid.currentTime / vid.duration) * 100;
+  const prog = document.getElementById('prog-' + cardId);
+  if (prog) prog.style.width = pct + '%';
+  const ts = document.getElementById('ts-' + cardId);
+  if (ts) ts.textContent = fmtTime(vid.currentTime) + ' / ' + fmtTime(vid.duration);
+}
+
+function handleTrackClick(e, cardId, filename) {
+  const vid = document.getElementById('vid-' + cardId);
+  if (!vid || !vid.duration) return;
+  const rect = e.currentTarget.getBoundingClientRect();
+  const pct  = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  const ts   = pct * vid.duration;
+  vid.currentTime = ts;
+  markerFormState[filename].pendingTs = ts;
+  const form = document.getElementById('form-' + cardId);
+  form.classList.add('visible');
+  document.getElementById('form-ts-' + cardId).textContent = '@ ' + fmtTime(ts);
+  updateIntensityVis(cardId);
+}
+
+function updateIntensityVis(cardId) {
+  const tag = document.getElementById('ftag-' + cardId).value;
+  const wrap = document.getElementById('int-wrap-' + cardId);
+  wrap.style.display = ['HIGH_POINT','COMBAT','ANCHOR'].includes(tag) ? '' : 'none';
+}
+
+function confirmMarker(cardId, filename) {
+  const ts       = markerFormState[filename].pendingTs;
+  const tag      = document.getElementById('ftag-' + cardId).value;
+  const intensity= parseInt(document.getElementById('fint-' + cardId).value) || 3;
+  const note     = document.getElementById('fnote-' + cardId).value.trim();
+  if (ts === null) return;
+  markerData[filename] = markerData[filename] || [];
+  markerData[filename].push({ timestamp: parseFloat(ts.toFixed(2)), duration: 3.0, tag, intensity, note });
+  markerData[filename].sort((a,b) => a.timestamp - b.timestamp);
+  renderMarkers(cardId, filename);
+  document.getElementById('form-' + cardId).classList.remove('visible');
+  document.getElementById('fnote-' + cardId).value = '';
+  markerFormState[filename].pendingTs = null;
+}
+
+function cancelMarker(cardId) {
+  document.getElementById('form-' + cardId).classList.remove('visible');
+}
+
+function deleteMarker(filename, idx) {
+  markerData[filename].splice(idx, 1);
+  const cardId = 'mc-' + filename.replace(/[^a-z0-9]/gi, '_');
+  renderMarkers(cardId, filename);
+}
+
+function renderMarkers(cardId, filename) {
+  const list  = document.getElementById('mlist-' + cardId);
+  const track = document.getElementById('track-' + cardId);
+  const vid   = document.getElementById('vid-' + cardId);
+  const dur   = vid && vid.duration ? vid.duration : 1;
+  const markers = markerData[filename] || [];
+
+  // Clear old pins from track
+  track.querySelectorAll('.marker-pin').forEach(p => p.remove());
+
+  // Render list
+  list.innerHTML = markers.length === 0
+    ? `<div style="font-size:11px;color:var(--muted);margin-top:6px">No markers yet — click the timeline to add one.</div>`
+    : markers.map((m,i) => `
+      <div class="marker-item">
+        <div class="marker-dot bg-${m.tag}"></div>
+        <span class="marker-ts">${fmtTime(m.timestamp)}</span>
+        <span class="marker-tag tag-${m.tag}">${m.tag.replace('_',' ')}</span>
+        ${['HIGH_POINT','COMBAT','ANCHOR'].includes(m.tag) ? `<span class="marker-intensity">Lv ${m.intensity}/5</span>` : '<span class="marker-intensity"></span>'}
+        <span class="marker-note">${m.note || ''}</span>
+        <button class="marker-del" onclick="deleteMarker('${filename}',${i})" title="Remove">✕</button>
+      </div>`).join('');
+
+  // Render pins on timeline
+  markers.forEach(m => {
+    const pin = document.createElement('div');
+    pin.className = 'marker-pin';
+    pin.style.left = ((m.timestamp / dur) * 100) + '%';
+    pin.style.background = TAG_COLORS[m.tag] || '#888';
+    pin.innerHTML = `<div class="pin-label">${fmtTime(m.timestamp)} · ${m.tag.replace('_',' ')}</div>`;
+    track.appendChild(pin);
+  });
+}
+
+// ─── Job Submission ────────────────────────────────────────────────────────────
+async function submitJob() {
+  const form = new FormData();
+
+  if (audioFiles.length === 0 || videoFiles.length === 0) {
+    showStatus('Please add at least one audio and one video file.', 'error'); return;
+  }
+  audioFiles.forEach(f => form.append('audio_files', f));
+  videoFiles.forEach(f => form.append('video_files', f));
+
+  form.append('user_prompt',      document.getElementById('prompt').value);
+  form.append('style_preset',     document.getElementById('style_preset').value);
+  form.append('cut_density',      document.getElementById('cut_density').value);
+  form.append('chaos_factor',     document.getElementById('chaos_factor').value);
+  form.append('effect_intensity', document.getElementById('effect_intensity').value);
+  form.append('linearity',        document.getElementById('linearity').value);
+  form.append('target_duration',  document.getElementById('target_duration').value);
+  form.append('transition_style', document.getElementById('transition_style').value);
+  form.append('resolution',       document.getElementById('resolution').value);
+  form.append('fps',              '24');
+
+  const vfxSelected = [...document.querySelectorAll('.vfx-check:checked')].map(c => c.value);
+  form.append('vfx_pack', vfxSelected.join(','));
+
+  // Collect all marker data across clips
+  const allMarkers = [];
+  Object.entries(markerData).forEach(([filename, marks]) => {
+    marks.forEach(m => allMarkers.push({ filename, ...m }));
+  });
+  if (allMarkers.length > 0)
+    form.append('clip_markers', JSON.stringify(allMarkers));
+
+  showStatus('Submitting job…', 'info');
+
+  try {
+    const res  = await fetch('/jobs', { method: 'POST', body: form });
+    const data = await res.json();
+    if (!res.ok) { showStatus('Error: ' + (data.detail || res.statusText), 'error'); return; }
+    const jobId = data.job_id;
+    showStatus(`Job <b>${jobId}</b> submitted. Processing…`, 'info', true);
+    pollJob(jobId);
+  } catch(e) { showStatus('Network error: ' + e.message, 'error'); }
+}
+
+async function pollJob(jobId) {
+  const interval = setInterval(async () => {
+    try {
+      const res  = await fetch('/jobs/' + jobId);
+      const data = await res.json();
+      const st   = data.status;
+      if (st === 'done') {
+        clearInterval(interval);
+        showStatus(`✅ Done! <a href="/jobs/${jobId}/download" style="color:var(--accent)" download>Download video</a>`, 'success');
+      } else if (st === 'failed') {
+        clearInterval(interval);
+        showStatus('❌ Pipeline failed: ' + (data.error || 'unknown error'), 'error');
+      } else {
+        showStatus(`⏳ Status: <b>${st}</b> — Job <b>${jobId}</b>`, 'info', true);
+      }
+    } catch(e) { /* keep polling */ }
+  }, 3000);
+}
+
+function showStatus(html, type, progress) {
+  const box = document.getElementById('status-box');
+  box.style.display = 'block';
+  box.className = type;
+  box.innerHTML = html + (progress ? `
+    <div class="progress-row">
+      <div class="progress-track"><div class="progress-fill" style="width:100%;animation:pulse 2s infinite"></div></div>
+    </div>` : '');
+}
+
+// ─── Utils ────────────────────────────────────────────────────────────────────
+function fmtTime(s) {
+  if (!s && s !== 0) return '—';
+  const m = Math.floor(s / 60);
+  const sec = (s % 60).toFixed(1).padStart(4,'0');
+  return `${m}:${sec}`;
+}
+</script>
+
+<style>
+@keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.5} }
+</style>
+</body>
+</html>

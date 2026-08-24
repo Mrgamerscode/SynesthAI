@@ -1,0 +1,7 @@
+curl -X POST http://localhost:8000/jobs/create \
+  -F "audio=@\"/d/Hue Man Entertainment/synesthai/data/input/audio/ytmp3free.cc_i-was-a-prisoner-in-your-skull-youtubemp3free.org.mp3\"" \
+  -F "videos=@\"/d/Hue Man Entertainment/synesthai/data/input/videos/exordium-a-rotoscoped-fantasy-epic-by-gorgonaut-ytmp4.savetube.vip.mp4\"" \
+  -F "chaos_factor=0.4" \
+  -F "cut_density=medium" \
+  -F "effect_intensity=0.8" \
+  -F "style_preset=horror"
