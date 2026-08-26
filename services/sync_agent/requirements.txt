@@ -1,4 +1,10 @@
-openai
-google-generativeai
+# Core
 redis
 pydantic
+requests
+numpy
+# Local AI (CLIP text encoder for prompt scoring)
+# torch CPU-only — install before open-clip-torch
+torch
+torchvision
+open-clip-torch

@@ -1,4 +1,4 @@
-# services/api/main.py  — fixed StaticFiles mount + backward-compat audio_path/video_path keys
+# services/api/main.py
 import uuid, json, os
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
@@ -8,15 +8,14 @@ import redis
 
 app = FastAPI(title="SynesthAI")
 
-# Mount static assets at /static only — never mount StaticFiles at "/"
-# (a root mount intercepts ALL paths including POST /jobs → 404)
+# Mount static assets at /static only — never at "/" (intercepts POST /jobs)
 static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 if os.path.isdir(static_dir):
     app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
 REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
-OUTPUT_DIR = "/output"
+OUTPUT_DIR = "/data/output"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 
@@ -36,6 +35,11 @@ async def index():
     return FileResponse(path)
 
 
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
 @app.post("/jobs")
 async def create_job(
     audio_files:      List[UploadFile] = File(...),
@@ -52,21 +56,23 @@ async def create_job(
     transition_style: str            = Form("dissolve"),
     vfx_pack:         Optional[str]  = Form(None),
     clip_markers:     Optional[str]  = Form(None),
+    clip_overrides:   Optional[str]  = Form(None),
 ):
     job_id = str(uuid.uuid4())
     r = get_redis()
 
-    # Parse clip_markers safely
-    parsed_markers = []
-    if clip_markers:
+    def _parse_json_list(raw):
+        if not raw:
+            return []
         try:
-            parsed_markers = json.loads(clip_markers)
-            if not isinstance(parsed_markers, list):
-                parsed_markers = []
+            val = json.loads(raw)
+            return val if isinstance(val, list) else []
         except (json.JSONDecodeError, ValueError):
-            parsed_markers = []
+            return []
 
-    # Save uploaded files to shared /data volume
+    parsed_markers   = _parse_json_list(clip_markers)
+    parsed_overrides = _parse_json_list(clip_overrides)
+
     job_dir = f"/data/jobs/{job_id}"
     os.makedirs(job_dir, exist_ok=True)
 
@@ -85,18 +91,10 @@ async def create_job(
 
     config = {
         "job_id":           job_id,
-
-        # ── Singular keys for backward compatibility with existing agents ──
-        # audio_agent/main.py uses job["audio_path"] (singular string)
-        # video_agent/main.py uses job["video_path"] (singular string)
-        # Keep these so existing agent code doesn't KeyError on startup.
         "audio_path":       audio_paths[0] if audio_paths else "",
         "video_path":       video_paths[0] if video_paths else "",
-
-        # ── Plural keys for multi-file support ─────────────────────────────
         "audio_paths":      audio_paths,
         "video_paths":      video_paths,
-
         "user_prompt":      user_prompt,
         "style_preset":     style_preset,
         "cut_density":      cut_density,
@@ -109,15 +107,17 @@ async def create_job(
         "transition_style": transition_style,
         "vfx_pack":         vfx_pack or "",
         "clip_markers":     parsed_markers,
+        "clip_overrides":   parsed_overrides,
     }
 
     r.set(f"job:status:{job_id}", "queued")
     r.rpush("jobs:audio", json.dumps(config))
 
     return JSONResponse({
-        "job_id":           job_id,
-        "status":           "queued",
-        "markers_received": len(parsed_markers),
+        "job_id":            job_id,
+        "status":            "queued",
+        "markers_received":  len(parsed_markers),
+        "overrides_received": len(parsed_overrides),
     })
 
 

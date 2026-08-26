@@ -1,6 +1,11 @@
-opencv-python-headless
-scenedetect[opencv]
-numpy
-Pillow
 redis
 pydantic
+numpy
+opencv-python-headless
+scenedetect[opencv]
+Pillow
+# Local AI stack
+mediapipe>=0.10.21
+open-clip-torch
+torch
+torchvision

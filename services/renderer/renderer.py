@@ -209,6 +209,8 @@ def _render_one_segment(
             vf_parts.append(flt)
 
     vf_chain = ",".join(vf_parts)
+    # Fix 1a: clone last frame if source clip is shorter than render_dur.
+    vf_chain += f",tpad=stop_mode=clone:stop_duration={render_dur:.4f}"
     atempo   = _build_atempo(speed)
 
     cmd = [
@@ -226,6 +228,7 @@ def _render_one_segment(
         "-video_track_timescale", SEGMENT_TIMESCALE,  # Fix B: uniform timescale
         "-c:a", "aac", "-ar", "44100",
         "-pix_fmt", "yuv420p",
+        "-t", str(render_dur),  # Fix 1b: output trim — exact segment length
         out_path,
     ]
     subprocess.run(cmd, check=True, capture_output=True, text=True)
@@ -306,6 +309,13 @@ def _xfade_concat_with_audio(
             f"[{out_label}]"
         )
         last_label = out_label
+
+    # Fix 2: pad final xfade output to cover total_duration.
+    # Prevents freeze when xfade chain ends before audio finishes.
+    filter_parts.append(
+        f"[{last_label]tpad=stop_mode=clone:stop_duration={total_duration + 1.0:.4f}[_vpad]"
+    )
+    last_label = "_vpad"
 
     audio_idx = len(segment_paths)
 

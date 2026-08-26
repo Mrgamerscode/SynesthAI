@@ -81,6 +81,51 @@
   .check-item input[type=checkbox] { accent-color: var(--accent); width: 14px; height: 14px; cursor: pointer; }
   
   /* ---- CLIP MARKERS ---- */
+
+  /* ── Section Overrides ─────────────────────────────────── */
+  #overrides-panel { display: none; }
+  .override-timeline {
+    position: relative; height: 28px; background: rgba(255,255,255,.04);
+    border: 1px solid var(--border); border-radius: 6px; margin: 10px 0;
+    overflow: hidden;
+  }
+  .override-block {
+    position: absolute; top: 0; height: 100%;
+    background: rgba(255,165,0,.35); border-left: 2px solid orange;
+    border-right: 2px solid orange; border-radius: 3px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 9px; color: orange; font-weight: 600; overflow: hidden;
+    white-space: nowrap; cursor: default;
+  }
+  .override-card {
+    background: rgba(255,165,0,.07); border: 1px solid rgba(255,165,0,.25);
+    border-radius: 8px; padding: 10px 12px; margin-bottom: 8px;
+    display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap;
+  }
+  .override-field { display: flex; flex-direction: column; gap: 4px; }
+  .override-field label { font-size: 10px; text-transform: uppercase;
+    letter-spacing: .8px; color: var(--muted); }
+  .override-field input[type=number], .override-field select {
+    background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    border-radius: 5px; padding: 5px 8px; font-size: 12px;
+    font-family: inherit; width: 90px;
+  }
+  .override-field select { width: 160px; }
+  .override-field input[type=text] {
+    background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    border-radius: 5px; padding: 5px 8px; font-size: 12px;
+    font-family: inherit; width: 140px;
+  }
+  .override-del { background: rgba(255,80,80,.15); border: 1px solid rgba(255,80,80,.3);
+    color: #ff5050; border-radius: 5px; padding: 5px 10px; font-size: 11px;
+    cursor: pointer; align-self: flex-end; margin-left: auto; }
+  .override-del:hover { background: rgba(255,80,80,.3); }
+  .btn-add-override {
+    background: rgba(255,165,0,.12); border: 1px solid rgba(255,165,0,.35);
+    color: orange; border-radius: 6px; padding: 6px 14px; font-size: 11px;
+    font-weight: 600; cursor: pointer; margin-top: 4px;
+  }
+  .btn-add-override:hover { background: rgba(255,165,0,.25); }
   #markers-panel { display: none; }
   
   .clip-marker-card { background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
@@ -226,6 +271,25 @@
     </div>
   </div>
 
+
+
+  <!-- SECTION CLIP OVERRIDES -->
+  <div class="section" id="overrides-panel">
+    <div class="section-title">🎯 Section Clip Overrides
+      <span style="font-size:10px;color:var(--muted);text-transform:none;font-weight:400;letter-spacing:0;margin-left:4px">
+        &mdash; pin specific clips to any output time range, overriding the AI choice
+      </span>
+    </div>
+    <div class="override-timeline" id="override-timeline">
+      <span id="override-timeline-empty" style="position:absolute;left:50%;transform:translateX(-50%);top:50%;transform:translate(-50%,-50%);font-size:10px;color:var(--muted)">no overrides yet</span>
+    </div>
+    <div style="font-size:10px;color:var(--muted);margin-bottom:8px">
+      Timeline represents the full output duration. Orange blocks show locked sections.
+    </div>
+    <div id="override-list"></div>
+    <button class="btn-add-override" onclick="addOverride()">+ Add Section Override</button>
+  </div>
+
   <!-- PROMPT -->
   <div class="section">
     <div class="section-title">✏️ Creative Prompt</div>
@@ -338,6 +402,8 @@
 <script>
 // ─── State ───────────────────────────────────────────────────────────────────
 const audioFiles = [];
+const sectionOverrides = [];  // {audioStart, audioEnd, sourceFile, clipStart, note}
+let audioDurationHint = 0;    // detected from audio file for timeline scaling
 const videoFiles = [];
 const markerData = {};        // { filename -> [{timestamp,duration,tag,intensity,note}] }
 const markerFormState = {};   // { filename -> {pendingTs} }
@@ -392,6 +458,7 @@ function addMarkerCard(file) {
   markerFormState[file.name] = { pendingTs: null };
   const panel = document.getElementById('markers-panel');
   panel.style.display = 'block';
+  showOverridePanel();  // also show override panel for videos
   const container = document.getElementById('marker-cards');
   const cardId = 'mc-' + file.name.replace(/[^a-z0-9]/gi, '_');
   if (document.getElementById(cardId)) return;
@@ -556,6 +623,106 @@ function renderMarkers(cardId, filename) {
 }
 
 // ─── Job Submission ────────────────────────────────────────────────────────────
+
+// ─── Section Overrides ────────────────────────────────────────────────────────
+
+function showOverridePanel() {
+  document.getElementById('overrides-panel').style.display = 'block';
+  renderOverrideList();
+}
+
+function updateAudioDuration(file) {
+  // Probe audio duration client-side for timeline scaling
+  const url = URL.createObjectURL(file);
+  const a = new Audio(url);
+  a.addEventListener('loadedmetadata', () => {
+    audioDurationHint = a.duration || 0;
+    URL.revokeObjectURL(url);
+    renderOverrideTimeline();
+  });
+}
+
+function overrideClipOptions() {
+  if (videoFiles.length === 0) return '<option value="">— upload video clips first —</option>';
+  return videoFiles.map(f => `<option value="${f.name}">${f.name}</option>`).join('');
+}
+
+function addOverride() {
+  sectionOverrides.push({ audioStart: 0, audioEnd: 10, sourceFile: '', clipStart: 0, note: '' });
+  renderOverrideList();
+}
+
+function removeOverride(idx) {
+  sectionOverrides.splice(idx, 1);
+  renderOverrideList();
+}
+
+function updateOverride(idx, field, value) {
+  sectionOverrides[idx][field] = value;
+  renderOverrideTimeline();
+}
+
+function renderOverrideList() {
+  const list = document.getElementById('override-list');
+  list.innerHTML = sectionOverrides.map((ov, idx) => `
+    <div class="override-card" id="ov-card-${idx}">
+      <div class="override-field">
+        <label>Output Start (sec)</label>
+        <input type="number" min="0" step="0.1" value="${ov.audioStart}"
+          oninput="updateOverride(${idx},'audioStart',+this.value)">
+      </div>
+      <div class="override-field">
+        <label>Output End (sec)</label>
+        <input type="number" min="0" step="0.1" value="${ov.audioEnd}"
+          oninput="updateOverride(${idx},'audioEnd',+this.value)">
+      </div>
+      <div class="override-field">
+        <label>Use Clip</label>
+        <select onchange="updateOverride(${idx},'sourceFile',this.value)">
+          <option value="">— pick a clip —</option>
+          ${videoFiles.map(f => `<option value="${f.name}" ${ov.sourceFile===f.name?'selected':''}>${f.name}</option>`).join('')}
+        </select>
+      </div>
+      <div class="override-field">
+        <label>Clip Offset (sec)</label>
+        <input type="number" min="0" step="0.1" value="${ov.clipStart}"
+          oninput="updateOverride(${idx},'clipStart',+this.value)"
+          title="Start this many seconds into the chosen clip">
+      </div>
+      <div class="override-field">
+        <label>Note (optional)</label>
+        <input type="text" value="${ov.note}" placeholder="e.g. hero entrance"
+          oninput="updateOverride(${idx},'note',this.value)">
+      </div>
+      <button class="override-del" onclick="removeOverride(${idx})">✕ Remove</button>
+    </div>`).join('');
+  renderOverrideTimeline();
+}
+
+function renderOverrideTimeline() {
+  const tl = document.getElementById('override-timeline');
+  const empty = document.getElementById('override-timeline-empty');
+  // Remove old blocks
+  [...tl.querySelectorAll('.override-block')].forEach(b => b.remove());
+  if (sectionOverrides.length === 0) {
+    empty.style.display = 'block'; return;
+  }
+  empty.style.display = 'none';
+  const totalDur = audioDurationHint || Math.max(...sectionOverrides.map(o => o.audioEnd), 60);
+  sectionOverrides.forEach(ov => {
+    if (ov.audioEnd <= ov.audioStart || !ov.sourceFile) return;
+    const leftPct  = (ov.audioStart / totalDur) * 100;
+    const widthPct = ((ov.audioEnd - ov.audioStart) / totalDur) * 100;
+    const block = document.createElement('div');
+    block.className = 'override-block';
+    block.style.left  = leftPct  + '%';
+    block.style.width = widthPct + '%';
+    block.title = `${ov.sourceFile} @ ${ov.audioStart}s–${ov.audioEnd}s`;
+    block.textContent = ov.sourceFile.replace(/\.[^.]+$/, '').slice(0, 12);
+    tl.appendChild(block);
+  });
+}
+
 async function submitJob() {
   const form = new FormData();
 
@@ -586,6 +753,19 @@ async function submitJob() {
   });
   if (allMarkers.length > 0)
     form.append('clip_markers', JSON.stringify(allMarkers));
+
+  // Section clip overrides (v8)
+  const validOverrides = sectionOverrides.filter(o => o.sourceFile && o.audioEnd > o.audioStart);
+  if (validOverrides.length > 0) {
+    const overridePayload = validOverrides.map(o => ({
+      audio_start:  o.audioStart,
+      audio_end:    o.audioEnd,
+      source_file:  o.sourceFile,
+      clip_start:   o.clipStart,
+      note:         o.note,
+    }));
+    form.append('clip_overrides', JSON.stringify(overridePayload));
+  }
 
   showStatus('Submitting job…', 'info');
 

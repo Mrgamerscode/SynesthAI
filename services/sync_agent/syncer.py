@@ -1,478 +1,757 @@
-# services/sync_agent/syncer.py
-import json, os, re, random
-from typing import Optional
+import json
+import random
+from typing import List, Dict, Optional
+from shared.schemas import (
+    AudioAnalysis, VideoLibrary, VideoClipSegment,
+    EDLEntry, EditDecisionList
+)
+from llm_client import call_llm_json
 
-# ── LLM client (lazy, Gemini with rule-based fallback) ──────────────────────
-_client = None
+# ─────────────────────────────────────────────────────────────────────────────
+# HELPERS
+# ─────────────────────────────────────────────────────────────────────────────
 
-def _get_client():
-    global _client
-    if _client is None:
-        api_key = os.getenv("GEMINI_API_KEY", "")
-        if not api_key:
-            return None
-        try:
-            import google.generativeai as genai
-            genai.configure(api_key=api_key)
-            _client = genai.GenerativeModel("gemini-1.5-flash")
-        except Exception:
-            _client = None
-    return _client
-
-
-def _llm(prompt: str) -> str:
-    client = _get_client()
-    if not client:
-        return ""
-    try:
-        resp = client.generate_content(prompt)
-        return resp.text or ""
-    except Exception as e:
-        print(f"[syncer] LLM error: {e}")
-        return ""
-
-
-# ── Marker helpers ──────────────────────────────────────────────────────────
-
-def _format_markers_for_prompt(clip_markers: list) -> str:
-    """Convert marker list to a readable string for LLM context."""
-    if not clip_markers:
-        return ""
-    lines = ["\n## USER-PLACED CLIP MARKERS\n"
-             "The user has manually scrubbed their video clips and placed the "
-             "following markers to guide the edit. Treat these as high-priority "
-             "editorial instructions:\n"]
-    # Group by filename
-    by_file = {}
-    for m in clip_markers:
-        fn = m.get("filename", "unknown")
-        by_file.setdefault(fn, []).append(m)
-
-    tag_instructions = {
-        "HIGH_POINT":    "PRIORITIZE — use this segment, it is a visual or emotional peak",
-        "ANCHOR":        "MUST INCLUDE — this segment must appear in the final edit",
-        "ESTABLISHING":  "Good establishing/intro shot for this clip",
-        "COMBAT":        "Action/combat footage — good for beat-synced rapid cuts",
-        "CUT_HERE":      "Suggested cut point — consider starting or ending a segment here",
-        "AVOID":         "SKIP — do not use footage near this timestamp",
-    }
-
-    for filename, marks in by_file.items():
-        lines.append(f"### {filename}")
-        for m in sorted(marks, key=lambda x: x.get("timestamp", 0)):
-            ts = m.get("timestamp", 0)
-            tag = m.get("tag", "HIGH_POINT")
-            intensity = m.get("intensity", 3)
-            note = m.get("note", "")
-            dur = m.get("duration", 3.0)
-            instruction = tag_instructions.get(tag, "")
-            mins = int(ts // 60)
-            secs = ts % 60
-            ts_str = f"{mins}:{secs:05.2f}"
-            intensity_str = f" [Intensity {intensity}/5]" if tag in ("HIGH_POINT", "COMBAT", "ANCHOR") else ""
-            note_str = f" — '{note}'" if note else ""
-            lines.append(f"  - {ts_str}{intensity_str} | {tag}{note_str}: {instruction}")
-        lines.append("")
-
-    lines.append("When building the EDL, ANCHOR and HIGH_POINT markers take "
-                 "precedence over algorithmic segment selection. "
-                 "AVOID markers define excluded timestamp ranges (±5 seconds). "
-                 "Intensity 5 markers should appear at or near the song's loudest beats.")
-    return "\n".join(lines)
+def _linearity_description(v: float) -> str:
+    if v >= 0.9:
+        return ("FULLY LINEAR (1.0): Clips MUST play in their exact sequential order "
+                "from the source video. No jumps. Long takes. Treat it as a single "
+                "continuous playback of the source material, timed to the music.")
+    elif v >= 0.75:
+        return (f"NEAR-LINEAR ({v:.0%}): Clips mostly follow the sequential order of the "
+                "source video. Only allow non-sequential jumps at major section "
+                "boundaries (drop, climax, breakdown). No random jumping mid-section.")
+    elif v >= 0.55:
+        return (f"MOSTLY LINEAR ({v:.0%}): Clips follow the source order as a backbone, "
+                "but you may jump non-sequentially for dramatic effect at key moments "
+                "(up to 20% of cuts). Prefer returning to where you left off after a jump.")
+    elif v >= 0.45:
+        return (f"BALANCED ({v:.0%}): Mix of sequential and non-sequential clips. "
+                "Roughly half the cuts advance the source sequentially; half jump "
+                "freely based on energy and mood matching.")
+    elif v >= 0.25:
+        return (f"MOSTLY NON-LINEAR ({v:.0%}): Clips may come from any point in the "
+                "source video. Prefer energy/mood matching over sequential order. "
+                "Use the sequential fallback only during rest/anchor moments.")
+    elif v >= 0.1:
+        return (f"HIGHLY NON-LINEAR ({v:.0%}): Clips are drawn almost entirely by "
+                "energy and mood match, with no regard for their original position.")
+    else:
+        return ("COMPLETELY NON-LINEAR (0.0): Ignore all sequential ordering. "
+                "Each clip is chosen purely by energy/mood match. Pure audio-reactive visual chaos.")
 
 
-def _apply_marker_constraints(segments: list, clip_markers: list,
-                              video_data: dict) -> list:
-    """
-    Rule-based: enforce ANCHOR markers (must include),
-    boost HIGH_POINT markers, remove AVOID ranges.
-    `segments` is a list of dicts with keys: clip, audio_start, audio_end,
-    clip_start (optional).
-    """
-    if not clip_markers:
-        return segments
+# ─────────────────────────────────────────────────────────────────────────────
+# SYSTEM PROMPTS
+# ─────────────────────────────────────────────────────────────────────────────
 
-    avoid_ranges = []   # [(filename, ts_start, ts_end)]
-    anchor_segments = []  # segments we MUST inject
+DIRECTOR_BRIEF_SYSTEM = """
+You are a visionary music video director. Read the audio analysis, video clip
+library, and user parameters, then write a complete DIRECTOR'S BRIEF.
 
-    for m in clip_markers:
-        fn  = m.get("filename", "")
-        ts  = float(m.get("timestamp", 0))
-        dur = float(m.get("duration", 3.0))
-        tag = m.get("tag", "")
+A great music video has:
+1. A VISUAL THROUGHLINE: one or two anchor clips the viewer returns to.
+2. AN ESCALATION ARC: visual intensity tracks the music.
+3. COLOR COHERENCY: sections share a temperature; jumps are intentional.
+4. MOTIF DEVELOPMENT: a visual idea introduced, developed, paid off.
+5. REST MOMENTS: quiet after intensity for emotional contrast.
 
-        if tag == "AVOID":
-            avoid_ranges.append((fn, max(0, ts - 5), ts + dur + 5))
+Assign every clip a ROLE: anchor / escalation / peak / rest / wildcard.
 
-        elif tag in ("ANCHOR", "HIGH_POINT") and m.get("intensity", 1) >= 4:
-            # Build a required segment for this clip near this timestamp
-            anchor_segments.append({
-                "clip": fn,
-                "clip_start": max(0, ts - 0.5),
-                "clip_duration": dur,
-                "tag": tag,
-                "intensity": m.get("intensity", 3),
-                "note": m.get("note", ""),
-            })
+If a USER DIRECTIVE is provided, it takes absolute priority over defaults.
+If a LINEARITY value is provided, it governs how clips are ordered -- honor it strictly.
 
-    # Filter out avoid ranges from existing segments
-    def is_avoided(seg):
-        clip = seg.get("clip", "")
-        cs   = seg.get("clip_start", 0)
-        for fn, a_start, a_end in avoid_ranges:
-            if fn in clip and a_start <= cs <= a_end:
-                return True
-        return False
+Output valid JSON only.
+"""
 
-    filtered = [s for s in segments if not is_avoided(s)]
-    return filtered, anchor_segments
+STRUCTURE_INTERPRETER_SYSTEM = """
+You are a film editor with 20 years of experience cutting music videos.
+You receive a director's brief and produce a detailed EDITORIAL PLAN.
 
+Your plan must map each audio section to a visual strategy, specifying:
+cut density, emotional intent, color direction, transition style, and
+whether to use sequential or non-sequential clips (per the linearity setting).
 
-# ── Main EDL builder ────────────────────────────────────────────────────────
+Coherency rules:
+- Anchor clip bookends (intro and outro)
+- Peak clip reserved for single highest-energy moment
+- After every peak section, next section uses rest/anchor clips
+- Cuts shorten as energy rises, lengthen as energy falls
+- Linearity setting governs sequential vs. free-jump clip selection
+
+Output valid JSON only.
+"""
+
+EDL_GENERATOR_SYSTEM = """
+You are an AI film editor assembling a music video.
+You have: director's brief, editorial plan, beat grid, clip library.
+
+HARD RULES:
+1. Every cut MUST land on a beat_grid timestamp.
+2. Clip duration = distance to next beat cut.
+3. Clips with role 'peak' only when audio energy > 0.7
+4. Clips with role 'rest' only when audio energy < 0.45
+5. Anchor clip at start, after every peak section, and at end.
+6. No more than 3 consecutive clips from the same source file.
+7. Min clip duration: 1.0s. Max: 8.0s.
+8. LINEARITY RULE: see the linearity instruction in the brief.
+   At high linearity: clip IDs advance sequentially through the library.
+   At low linearity: clip IDs chosen freely by energy/mood.
+9. TRANSITION RULE: use the preferred_transition_style at section boundaries.
+   Use "cut" within fast sections. Reserve slow transitions for emotional beats.
+   Always set transition_duration (0.2-1.0 s). First clip MUST use "cut".
+
+SOFT RULES:
+- Match clip color_temperature to section color direction.
+- Vary clip duration.
+- High motion_intensity on sub_bass_hits.
+
+Output valid JSON only.
+"""
 
 EFFECT_SELECTOR_SYSTEM = """
-You are an expert video editor AI called SynesthAI. Your job is to create an
-Edit Decision List (EDL) that synchronises video clips to a music track.
+You are a VFX supervisor creating audio-tactile synesthesia.
+Goal: the viewer physically FEELS the music.
 
-You will receive:
-1. Audio analysis (beats, tempo, segments, energy profile)
-2. Video clip metadata (filenames, durations, detected scenes)
-3. A creative prompt from the user
-4. Optional user-placed clip markers with timestamps and tags
-5. Edit parameters (linearity, chaos, VFX, transition style)
+--- AVAILABLE EFFECTS ---
+PER-CLIP VISUAL EFFECTS (set in 'effects' array):
+  zoom_pulse         - ONLY on sub_bass_hits. Max 1 per 2s.
+  flash              - ONLY on sharp transients. Very brief.
+  chromatic_aberration - ONCE or TWICE at the climactic peak only.
+  sat_surge          - chorus / emotional release moments.
+  motion_blur        - sustained fast sections.
+  vignette_pulse     - dread, slow sections before drop.
+  vignette           - atmospheric darkness overlay (subtle).
+  color_warm         - bright/major key moments.
+  color_cool         - dark/minor key moments.
+  desaturate         - breakdowns, silence, before a drop.
+  speed_ramp_up      - 2-4 beats before a drop.
+  speed_ramp_down    - first beat after a drop.
+  lut_orange_teal    - cinematic warm/teal color grade.
+  lut_horror         - sickly green horror grade.
+  lut_bleach         - washed-out bleach bypass look.
+  lut_cold_crush     - cold, blue-steel grade.
+  bloom              - soft glow / highlight bloom.
+  glitch             - moderate digital corruption.
+  glitch_heavy       - extreme corruption (climax only).
+  scan_lines         - retro CRT scan-line overlay.
+  contrast_crush     - punchy high-contrast.
+  halation           - filmic red-glow highlight halation.
+  overexpose         - blown-out highlights.
 
-Output a single JSON object matching this schema exactly:
-{
-  "entries": [
-    {
-      "clip": "<filename>",
-      "audio_start": <float, seconds into the song>,
-      "audio_end": <float>,
-      "clip_playback_speed": <float, 1.0 = normal>,
-      "effects": ["<effect_name>", ...],
-      "transition_in": "<xfade_type or cut>",
-      "transition_duration": <float, seconds>
-    }
-  ],
-  "total_duration": <float>
-}
+COHERENCY RULES:
+- Most clips get NO effects.
+- Max 2 effects per clip.
+- Effects must contrast across sections.
+- First clip: NO effects.
+- chromatic_aberration, glitch_heavy: extreme moments only.
+- LUT effects: use ONE grade per video section, not mixed.
+- Only use effects present in the enabled_vfx_pack (if provided).
 
-Available effects: zoom_pulse, flash, chromatic_aberration, sat_surge,
-motion_blur, vignette_pulse, color_warm, color_cool, desaturate,
-speed_ramp_up, speed_ramp_down, vignette, lut_orange_teal, lut_horror,
-lut_bleach, lut_cold_crush, bloom, glitch, glitch_heavy, scan_lines,
-contrast_crush, halation, overexpose
+Honor the user directive when it influences effect character.
 
-Rules:
-- Match cuts to beat timestamps when possible
-- ANCHOR markers MUST appear in the EDL near their timestamp
-- HIGH_POINT (intensity 4-5) should align with the loudest beats
-- AVOID markers define excluded clip regions (±5 seconds)
-- Respect linearity: 1.0 = strict chronological clip order,
-  0.0 = any clip at any time
-- Ensure total_duration matches the target
+Output valid JSON only.
 """
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MAIN ENTRY POINT
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CLIP PROMPT SCORING  (100% local, runs in-process)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _score_clips_with_prompt(
+    clips: List[VideoClipSegment],
+    prompt: str,
+) -> List[float]:
+    """
+    Encode the user prompt with CLIP text encoder and compute cosine similarity
+    against each clip's pre-computed image embedding (stored by video_agent).
+    Returns a list of scores in [0, 1] (0.5 = neutral / no embedding).
+    """
+    if not prompt or not any(c.clip_embedding for c in clips):
+        return [0.5] * len(clips)
+    try:
+        import torch
+        import open_clip
+        import numpy as np
+        model, _, _ = open_clip.create_model_and_transforms('ViT-B-32', pretrained='openai')
+        tokenizer   = open_clip.get_tokenizer('ViT-B-32')
+        model.eval()
+        tokens  = tokenizer([prompt])
+        with torch.no_grad():
+            txt_emb = model.encode_text(tokens)
+            txt_emb = txt_emb / txt_emb.norm(dim=-1, keepdim=True)
+        txt_vec = txt_emb[0].numpy().astype(np.float32)
+
+        scores = []
+        for clip in clips:
+            if clip.clip_embedding and len(clip.clip_embedding) == 512:
+                img_vec = np.array(clip.clip_embedding, dtype=np.float32)
+                # Both vectors are already L2-normalised; dot = cosine similarity
+                raw   = float(np.dot(txt_vec, img_vec))
+                score = (raw + 1.0) / 2.0   # map [-1, 1] → [0, 1]
+            else:
+                score = 0.5
+            scores.append(round(score, 4))
+
+        best  = sorted(scores, reverse=True)[:3]
+        print(f"[sync_agent] CLIP prompt scores — top 3: {best}", flush=True)
+        return scores
+    except Exception as e:
+        print(f"[sync_agent] CLIP scoring skipped: {e}", flush=True)
+        return [0.5] * len(clips)
 
 
 def build_edl(
-    audio_data: dict,
-    video_data: dict,
-    config: dict,
-    transition_style: str = "dissolve",
-    vfx_pack: str = "",
-) -> dict:
-    """
-    Build an Edit Decision List.
-    config may contain 'clip_markers': list of marker dicts.
-    Returns {"status": "ok", "result": <edl dict>}.
-    """
-    clip_markers = config.get("clip_markers", [])
-    user_prompt  = config.get("user_prompt", "")
-    linearity    = float(config.get("linearity", 0.75))
-    chaos        = float(config.get("chaos_factor", 0.5))
-    intensity    = float(config.get("effect_intensity", 0.7))
-    target_dur   = int(config.get("target_duration", 240))
+    audio: AudioAnalysis,
+    library: VideoLibrary,
+    chaos_factor:      float          = 0.3,
+    cut_density:       str            = "medium",
+    effect_intensity:  float          = 0.7,
+    style_preset:      str            = "horror",
+    target_duration:   Optional[float]= None,
+    use_llm:           bool           = True,
+    user_prompt:       Optional[str]  = None,
+    linearity:         float          = 0.5,
+    transition_style:  str            = "dissolve",
+    vfx_pack:          str            = "",
+) -> EditDecisionList:
+    target_duration  = target_duration or audio.duration
+    linearity        = max(0.0, min(1.0, linearity))
+    vfx_list         = [v.strip() for v in vfx_pack.split(",") if v.strip()] if vfx_pack else []
+    print(f"[sync_agent] Building EDL — {target_duration:.1f}s "
+          f"chaos={chaos_factor} style={style_preset} "
+          f"linearity={linearity:.0%} transition={transition_style} "
+          f"vfx={vfx_list or 'default'}")
+    if user_prompt:
+        print(f"[sync_agent] User directive: '{user_prompt[:100]}'")
 
-    marker_context = _format_markers_for_prompt(clip_markers)
+    candidate_map = _map_candidates(audio, library, chaos_factor)
+    sorted_clips  = sorted(library.clips, key=lambda c: (c.source_file, c.start))
+    # CLIP prompt scoring (local, optional)
+    clip_scores = _score_clips_with_prompt(sorted_clips, user_prompt or '') if user_prompt else [0.5] * len(sorted_clips)
 
-    # ── Stage 1: Scene/mood analysis ───────────────────────────────────────
-    analysis_prompt = f"""
-Analyse this audio and video data for a music video edit.
+    if use_llm and library.clips:
+        edl = _llm_edl_pass(
+            audio, library, sorted_clips, candidate_map,
+            chaos_factor, cut_density, effect_intensity,
+            style_preset, target_duration, user_prompt,
+            linearity, transition_style, vfx_list
+        )
+    else:
+        print("[sync_agent] LLM disabled — rule-based EDL")
+        edl = _rule_based_edl(
+            audio, library, sorted_clips, candidate_map,
+            chaos_factor, target_duration, user_prompt,
+            linearity, transition_style, vfx_list
+        )
 
-AUDIO DATA:
-{json.dumps(audio_data, indent=2)[:3000]}
-
-VIDEO CLIPS:
-{json.dumps(list(video_data.keys()), indent=2)}
-
-USER PROMPT:
-{user_prompt or 'No specific prompt provided.'}
-{marker_context}
-
-Return a JSON object with:
-- "mood": one word
-- "dominant_energy": float 0-1
-- "recommended_cut_density": "sparse" | "moderate" | "dense" | "frantic"
-- "key_moments": list of {{"audio_time": float, "description": str}}
-- "anchor_timestamps": list of audio timestamps where ANCHOR/HIGH_POINT markers should appear
-Return only the JSON, no other text.
-"""
-    analysis_raw = _llm(analysis_prompt)
-    try:
-        analysis = json.loads(_extract_json(analysis_raw))
-    except Exception:
-        analysis = {"mood": "neutral", "dominant_energy": 0.6,
-                    "recommended_cut_density": "moderate",
-                    "key_moments": [], "anchor_timestamps": []}
-
-    # ── Stage 2: Segment plan ──────────────────────────────────────────────
-    segment_prompt = f"""
-You are planning a music video edit. Given the analysis below, create a
-high-level segment plan showing which video clips should play during which
-parts of the song.
-
-ANALYSIS:
-{json.dumps(analysis, indent=2)}
-
-VIDEO CLIPS AVAILABLE:
-{json.dumps({k: v.get('duration', 0) for k, v in video_data.items()}, indent=2)}
-
-AUDIO SEGMENTS:
-{json.dumps(audio_data.get('segments', [])[:20], indent=2)}
-
-USER PROMPT: {user_prompt or 'No prompt.'}
-{marker_context}
-
-Linearity: {linearity} (1.0=strict chronological, 0.0=free)
-Target duration: {target_dur} seconds
-Transition style: {transition_style}
-
-Return JSON: {{"plan": [{{"audio_start": float, "audio_end": float,
-"clip": str, "description": str, "priority": "anchor"|"high"|"normal"}}]}}
-"""
-    plan_raw = _llm(segment_prompt)
-    try:
-        plan = json.loads(_extract_json(plan_raw)).get("plan", [])
-    except Exception:
-        plan = []
-
-    # ── Stage 3: Full EDL generation ───────────────────────────────────────
-    vfx_list = [v.strip() for v in vfx_pack.split(",") if v.strip()] if vfx_pack else []
-
-    edl_prompt = f"""
-{EFFECT_SELECTOR_SYSTEM}
-
-AUDIO DATA:
-{json.dumps(audio_data, indent=2)[:4000]}
-
-VIDEO CLIPS:
-{json.dumps({k: {{"duration": v.get('duration',0)}} for k,v in video_data.items()}, indent=2)}
-
-SEGMENT PLAN:
-{json.dumps(plan, indent=2)}
-
-USER PROMPT: {user_prompt or 'No prompt.'}
-{marker_context}
-
-PARAMETERS:
-- linearity: {linearity}
-- chaos_factor: {chaos}
-- effect_intensity: {intensity}
-- transition_style: {transition_style}
-- vfx_pack: {vfx_list}
-- target_duration: {target_dur}
-
-Generate the full EDL JSON now. Output ONLY valid JSON matching the schema.
-"""
-    edl_raw = _llm(edl_prompt)
-    try:
-        edl = json.loads(_extract_json(edl_raw))
-        if "entries" in edl and len(edl["entries"]) > 0:
-            return {"status": "ok", "result": edl}
-    except Exception:
-        pass
-
-    # ── Fallback: rule-based EDL ───────────────────────────────────────────
-    print("[syncer] LLM EDL failed, using rule-based fallback")
-    edl = _rule_based_edl(audio_data, video_data, config,
-                          transition_style, vfx_list, clip_markers)
-    return {"status": "ok", "result": edl}
+    print(f"[sync_agent] EDL built: {len(edl.entries)} entries")
+    return edl
 
 
-def _rule_based_edl(
-    audio_data: dict,
-    video_data: dict,
-    config: dict,
+# ─────────────────────────────────────────────────────────────────────────────
+# LLM PIPELINE (4 stages)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _llm_edl_pass(
+    audio: AudioAnalysis,
+    library: VideoLibrary,
+    sorted_clips: List[VideoClipSegment],
+    candidate_map: Dict,
+    chaos_factor: float,
+    cut_density: str,
+    effect_intensity: float,
+    style_preset: str,
+    target_duration: float,
+    user_prompt: Optional[str],
+    linearity: float,
     transition_style: str,
-    vfx_list: list,
-    clip_markers: list,
-) -> dict:
-    """Deterministic fallback EDL builder with marker awareness."""
-    beats       = audio_data.get("beats", [])
-    segments    = audio_data.get("segments", [])
-    clip_names  = list(video_data.keys())
-    target_dur  = int(config.get("target_duration", 240))
-    linearity   = float(config.get("linearity", 0.75))
-    chaos       = float(config.get("chaos_factor", 0.5))
-    intensity   = float(config.get("effect_intensity", 0.7))
+    vfx_list: List[str],
+    clip_scores: Optional[List[float]] = None,
+) -> EditDecisionList:
 
-    if not clip_names:
-        return {"entries": [], "total_duration": 0}
-
-    # Build beat-boundary timestamps
-    beat_times = [float(b) for b in beats if float(b) <= target_dur]
-    if not beat_times:
-        beat_times = list(range(0, target_dur + 4, 4))
-
-    # Group markers by type for quick lookup
-    anchor_markers = [m for m in clip_markers
-                      if m.get("tag") in ("ANCHOR", "HIGH_POINT")
-                      and m.get("intensity", 0) >= 4]
-    avoid_ranges   = [(m.get("filename",""),
-                       float(m.get("timestamp",0)) - 5,
-                       float(m.get("timestamp",0)) + float(m.get("duration",3)) + 5)
-                      for m in clip_markers if m.get("tag") == "AVOID"]
-
-    entries = []
-    clip_idx = 0
-    n = len(clip_names)
-
-    def next_clip(current_idx):
-        if linearity >= 0.9:
-            return (current_idx + 1) % n
-        elif linearity <= 0.1:
-            return random.randint(0, n - 1)
-        else:
-            if random.random() < linearity:
-                return (current_idx + 1) % n
-            else:
-                return random.randint(0, n - 1)
-
-    def is_avoided(clip_name, ts):
-        for fn, a, b in avoid_ranges:
-            if fn in clip_name and a <= ts <= b:
-                return True
-        return False
-
-    def pick_effects(energy: float, section: str) -> list:
-        fx = []
-        if vfx_list:
-            fx = [v for v in vfx_list
-                  if random.random() < (intensity * energy)]
-        if not fx and energy > 0.7:
-            fx = ["chromatic_aberration"] if intensity > 0.5 else []
-        return fx[:3]
-
-    def transition_for_section(section: str) -> tuple:
-        """Returns (transition_in, duration)."""
-        section_map = {
-            "intro":  ("fadeblack", 0.5),
-            "verse":  (transition_style, 0.3),
-            "chorus": (transition_style, 0.25),
-            "bridge": ("dissolve",  0.5),
-            "outro":  ("fadeblack", 0.8),
+    _scores = clip_scores or [0.5] * len(sorted_clips)
+    clip_summaries = []
+    for i, c in enumerate(sorted_clips[:25]):
+        pm = c.pose_motion or {}
+        entry = {
+            "id":         i,
+            "seq_index":  i,
+            "file":       c.source_file.split("/")[-1],
+            "start":      round(c.start, 2),
+            "end":        round(c.end, 2),
+            "duration":   round(c.end - c.start, 2),
+            "energy":     round(c.energy, 2),
+            "motion":     round(c.motion_intensity, 2),
+            "color_temp": round(c.color_temperature),
+            "hue":        c.dominant_hue,
+            "mood":       c.mood_tags,
+            "clip_score": _scores[i] if i < len(_scores) else 0.5,
         }
-        return section_map.get(section, (transition_style, 0.3))
+        if pm.get("pose_detected"):
+            entry["hip_osc_hz"]    = pm.get("hip_osc_hz", 0)
+            entry["hip_amp"]       = pm.get("hip_osc_amplitude", 0)
+            entry["hand_speed"]    = pm.get("hand_speed", 0)
+        clip_summaries.append(entry)
 
-    # Pre-compute audio segment map
-    seg_map = {}  # beat_time -> {label, energy}
-    for seg in segments:
-        seg_start = float(seg.get("start", 0))
-        seg_end   = float(seg.get("end", seg_start + 10))
-        label     = seg.get("label", "verse")
-        energy    = float(seg.get("energy", 0.5))
-        for bt in beat_times:
-            if seg_start <= bt <= seg_end:
-                seg_map[bt] = {"label": label, "energy": energy}
+    audio_summary = {
+        "duration":  round(audio.duration, 1),
+        "tempo":     round(audio.global_tempo, 1),
+        "sections":  [
+            {
+                "label":   s.label,
+                "start":   round(s.start, 2),
+                "end":     round(s.end, 2),
+                "energy":  round(s.energy, 2),
+                "valence": round(s.valence, 2),
+                "tempo":   round(s.tempo, 1),
+            }
+            for s in audio.segments
+        ],
+        "peak_energy_at": round(
+            max(audio.segments, key=lambda s: s.energy).start, 2
+        ) if audio.segments else 0,
+        "sub_bass_hits_sample": audio.sub_bass_hits[:5],
+        "transients_sample":    audio.transient_hits[:5],
+    }
 
-    # Build entries at each beat boundary
-    prev_audio_end = 0.0
-    for i, bt in enumerate(beat_times):
-        if bt >= target_dur:
-            break
-        next_bt = beat_times[i + 1] if i + 1 < len(beat_times) else min(bt + 4, target_dur)
-        seg_info = seg_map.get(bt, {"label": "verse", "energy": 0.5})
-        label  = seg_info["label"]
-        energy = seg_info["energy"]
+    linearity_desc = _linearity_description(linearity)
 
-        clip = clip_names[clip_idx % n]
-        # Skip avoided timestamps at start of clip
-        clip_ts = 0.0
-        if is_avoided(clip, clip_ts):
-            clip_ts = float(video_data.get(clip, {}).get("duration", 10)) * 0.3
+    directive_parts = []
+    if user_prompt:
+        directive_parts.append(
+            f"\n===== USER DIRECTIVE (highest priority) =====\n"
+            f"{user_prompt}\n"
+            f"============================================="
+        )
+    directive_parts.append(
+        f"\n===== LINEARITY SETTING: {linearity:.0%} =====\n"
+        f"{linearity_desc}\n"
+        f"The clip library is already sorted in sequential source order (seq_index 0, 1, 2...).\n"
+        f"================================================"
+    )
+    directive_parts.append(
+        f"\n===== TRANSITION & VFX =====\n"
+        f"preferred_transition_style: {transition_style}\n"
+        f"Use this transition at section boundaries. Use 'cut' within fast sections.\n"
+        + (
+            f"enabled_vfx_pack: {', '.join(vfx_list)}\n"
+            f"ONLY assign effects from this list.\n"
+            if vfx_list else
+            f"enabled_vfx_pack: all effects available\n"
+        ) +
+        f"============================"
+    )
+    directive_block = "\n".join(directive_parts)
 
-        trans_in, trans_dur = transition_for_section(label)
-        effects = pick_effects(energy, label)
+    # ── Stage 0: Director's Brief ────────────────────────────────────────
+    print("[sync_agent] Stage 0: Director's brief...")
+    brief_user = json.dumps({
+        "style_preset":  style_preset,
+        "chaos_factor":  chaos_factor,
+        "linearity":     linearity,
+        "audio_summary": audio_summary,
+        "clip_library":  clip_summaries,
+        "instruction":
+            "Assign every clip a role (anchor/escalation/peak/rest/wildcard). "
+            "Define the visual throughline. Name the ANCHOR and PEAK clips by id. "
+            "Describe the color arc. Honor the linearity and user directive.",
+    })
+    brief_schema = {
+        "visual_throughline": "string",
+        "color_arc": "string",
+        "anchor_clip_id": 0,
+        "peak_clip_id": 1,
+        "clip_roles": {"0": "anchor", "1": "peak"},
+        "style_notes": "string",
+        "linearity_applied": "brief description",
+        "user_directive_applied": "brief description",
+    }
+    brief_user += directive_block
+    brief_user += f"\n\nReturn JSON matching: {json.dumps(brief_schema)}"
+    director_brief = call_llm_json(DIRECTOR_BRIEF_SYSTEM, brief_user)
+    print(f"[sync_agent] Throughline: '{director_brief.get('visual_throughline','N/A')[:80]}'")
 
-        entries.append({
-            "clip": clip,
-            "audio_start": round(bt, 3),
-            "audio_end":   round(next_bt, 3),
-            "clip_playback_speed": 1.0,
-            "effects": effects,
-            "transition_in": trans_in,
-            "transition_duration": trans_dur,
+    # ── Stage 1: Structure Interpreter ───────────────────────────────────
+    print("[sync_agent] Stage 1: Editorial plan...")
+    plan_user = json.dumps({
+        "director_brief":           director_brief,
+        "audio_summary":            audio_summary,
+        "style_preset":             style_preset,
+        "cut_density":              cut_density,
+        "linearity":                linearity,
+        "preferred_transition":     transition_style,
+        "instruction":
+            "Create a section-by-section editorial plan. "
+            "For each section specify: clip roles, cut density, color direction, "
+            "transition style, emotional intent, and whether clips should be drawn "
+            "sequentially or freely (per the linearity setting).",
+    })
+    plan_schema = {
+        "emotional_arc": "one sentence",
+        "section_plans": [{
+            "label":              "drop",
+            "start":              45.2,
+            "end":                72.0,
+            "clip_roles_allowed": ["peak", "escalation"],
+            "cut_density_beats":  1,
+            "color_direction":    "blown-out warm",
+            "transition":         "cut",
+            "transition_duration": 0.3,
+            "emotional_intent":   "cathartic explosion",
+            "clip_selection":     "sequential",
+            "use_anchor_at_end":  True,
+        }],
+        "key_moments": [{"timestamp": 45.2, "type": "drop", "treatment": "string"}],
+    }
+    plan_user += directive_block
+    plan_user += f"\n\nReturn JSON matching: {json.dumps(plan_schema)}"
+    editorial_plan = call_llm_json(STRUCTURE_INTERPRETER_SYSTEM, plan_user)
+    print(f"[sync_agent] Arc: '{editorial_plan.get('emotional_arc','N/A')[:80]}'")
+
+    # ── Stage 2: EDL Generator ──────────────────────────────────────────
+    print("[sync_agent] Stage 2: EDL generation...")
+    beat_grid = [round(b.timestamp, 3) for b in audio.beats[:60]]
+
+    # Slim editorial plan for Stage 2 to stay within Ollama context limit
+    _slim_plan = {
+        "emotional_arc": editorial_plan.get("emotional_arc", ""),
+        "section_plans": editorial_plan.get("section_plans", [])[:6],
+        "key_moments":   editorial_plan.get("key_moments",   [])[:4],
+    }
+    edl_user = json.dumps({
+        "director_brief":          director_brief,
+        "editorial_plan":          _slim_plan,
+        "beat_grid":               beat_grid,
+        "clip_library":            clip_summaries,
+        "target_duration":         target_duration,
+        "chaos_factor":            chaos_factor,
+        "linearity":               linearity,
+        "preferred_transition":    transition_style,
+        "instruction":
+            "Generate the full EDL. Every cut on a beat_grid timestamp. "
+            "Apply all hard rules. Honor linearity and transition rules. "
+            "Anchor clip at start and end. First entry must have transition_in='cut'.",
+    })
+    edl_schema = {
+        "edl": [{
+            "audio_start":        0.0,
+            "audio_end":          2.4,
+            "clip_id":            0,
+            "clip_start_offset":  0.0,
+            "playback_speed":     1.0,
+            "transition_in":      "cut",
+            "transition_duration": 0.3,
+            "reasoning":          "anchor clip opens the video",
+        }]
+    }
+    edl_user += directive_block
+    edl_user += f"\n\nReturn JSON matching: {json.dumps(edl_schema)}"
+    raw_edl = call_llm_json(EDL_GENERATOR_SYSTEM, edl_user)
+    print(f"[sync_agent] Raw EDL entries: {len(raw_edl.get('edl', []))}")
+
+    # ── Stage 3: Effect Selector ──────────────────────────────────────────
+    print("[sync_agent] Stage 3: Effect selection...")
+    fx_user = json.dumps({
+        "director_brief":  director_brief,
+        "editorial_plan":  _slim_plan,
+        "edl_preview":     raw_edl.get("edl", [])[:50],
+        "audio_events": {
+            "sub_bass_hits": audio.sub_bass_hits[:40],
+            "transients":    audio.transient_hits[:40],
+            "sections":      [{"label": s.label, "start": s.start, "energy": s.energy}
+                              for s in audio.segments],
+        },
+        "effect_intensity":   effect_intensity,
+        "enabled_vfx_pack":   vfx_list or "all",
+        "instruction":
+            "Assign effects. Most clips get none. First clip: no effects. "
+            "Reserve chromatic_aberration and glitch_heavy for the single climactic moment. "
+            "LUT effects (lut_*): pick one grade per section, not mixed. "
+            "Honor the enabled_vfx_pack constraint.",
+    })
+    fx_schema = {
+        "enriched_edl": [{
+            "audio_start":         0.0,
+            "effects":             [],
+            "playback_speed":      1.0,
+            "transition_in":       "cut",
+            "transition_duration": 0.3,
+        }]
+    }
+    fx_user += directive_block
+    fx_user += f"\n\nReturn JSON matching: {json.dumps(fx_schema)}"
+    enriched = call_llm_json(EFFECT_SELECTOR_SYSTEM, fx_user)
+
+    return _merge_edl(raw_edl, enriched, sorted_clips, audio)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MERGE
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _merge_edl(
+    raw_edl: dict,
+    enriched: dict,
+    sorted_clips: List[VideoClipSegment],
+    audio: AudioAnalysis,
+) -> EditDecisionList:
+    # Build a lookup from audio_start -> enriched entry (effects, transition overrides)
+    effects_map: Dict[float, dict] = {
+        float(e.get("audio_start", -1)): e
+        for e in enriched.get("enriched_edl", [])
+    }
+
+    entries: List[EDLEntry] = []
+    for raw in raw_edl.get("edl", []):
+        clip_id = raw.get("clip_id", 0)
+        clip    = sorted_clips[clip_id % len(sorted_clips)] if sorted_clips else None
+        if clip is None:
+            continue
+
+        clip_start_offset = float(raw.get("clip_start_offset", 0.0))
+        # Clamp offset so clip always has positive duration
+        _clip_avail = max(0.0, clip.end - clip.start - 0.1)
+        clip_start_offset = max(0.0, min(clip_start_offset, _clip_avail))
+        audio_start  = float(raw.get("audio_start", 0.0))
+        audio_end    = float(raw.get("audio_end", audio_start + 2.0))
+        seg_duration = audio_end - audio_start
+
+        clip_copy = clip.model_copy(update={
+            "start": clip.start + clip_start_offset,
+            "end":   min(clip.end, clip.start + clip_start_offset + seg_duration),
         })
 
-        prev_audio_end = next_bt
-        clip_idx = next_clip(clip_idx)
+        ef   = effects_map.get(audio_start, {})
+        efx_raw = ef.get("effects", []) or raw.get("effects", [])
+        efx = [e.get("name", str(e)) if isinstance(e, dict) else str(e) for e in efx_raw]
+        spd  = float(ef.get("playback_speed", raw.get("playback_speed", 1.0)))
 
-    # Inject ANCHOR / HIGH_POINT markers into the EDL
-    # Find the closest entry to each marker's expected audio position
-    # and replace with the marker's clip+timestamp
-    for m in sorted(anchor_markers, key=lambda x: x.get("intensity", 0), reverse=True):
-        filename  = m.get("filename", "")
-        clip_ts   = float(m.get("timestamp", 0))
-        dur       = float(m.get("duration", 3.0))
-        intensity_m = m.get("intensity", 4)
+        # Prefer enriched stage's transition_in (Stage 3) over raw EDL (Stage 2)
+        # Fall back through: enriched -> raw -> "cut"
+        t_in  = (ef.get("transition_in")
+                 or raw.get("transition_in")
+                 or raw.get("transition")  # backward compat
+                 or "cut")
+        t_dur = float(
+            ef.get("transition_duration")
+            or raw.get("transition_duration")
+            or 0.3
+        )
 
-        # Find anchor_timestamps from analysis or place at proportional position
-        # Use intensity to determine where in the song this should appear
-        # Intensity 5 → near end (climax), intensity 1 → early
-        song_position = (intensity_m / 5.0) * target_dur * 0.8 + target_dur * 0.05
+        entries.append(EDLEntry(
+            clip=clip_copy,
+            audio_start=audio_start,
+            audio_end=audio_end,
+            clip_playback_speed=spd,
+            effects=efx,
+            transition_in=t_in,
+            transition_duration=t_dur,
+        ))
 
-        # Find nearest entry
-        best_idx = 0
-        best_dist = float("inf")
-        for idx, e in enumerate(entries):
-            d = abs(e["audio_start"] - song_position)
-            if d < best_dist:
-                best_dist = d
-                best_idx = idx
+    if not entries:
+        print("[sync_agent] LLM returned empty EDL — falling back")
+        return _rule_based_edl(
+            type('A', (), {
+                'duration': 60, 'beats': [], 'segments': [],
+                'sub_bass_hits': [], 'transient_hits': []
+            })(),
+            type('L', (), {'clips': sorted_clips})(),
+            sorted_clips, {}, 0.3, 60, None, 0.5, "dissolve", []
+        )
 
-        if entries:
-            entry = entries[best_idx].copy()
-            entry["clip"] = filename
-            entry["_marker_clip_start"] = clip_ts
-            entry["_marker_tag"] = m.get("tag", "")
-            if m.get("tag") == "HIGH_POINT" and intensity_m >= 4:
-                entry["effects"] = [v for v in vfx_list][:4] or ["bloom", "chromatic_aberration"]
-            entries[best_idx] = entry
-
-    total = entries[-1]["audio_end"] if entries else 0
-    return {"entries": entries, "total_duration": round(total, 3)}
-
-
-def _extract_json(text: str) -> str:
-    """Extract first JSON object or array from text."""
-    text = text.strip()
-    # Remove markdown code fences
-    text = re.sub(r"```(?:json)?\s*", "", text)
-    text = re.sub(r"```\s*", "", text)
-    text = text.strip()
-    # Find first { or [
-    for i, ch in enumerate(text):
-        if ch in ("{", "["):
-            return text[i:]
-    return text
+    return EditDecisionList(entries=entries, total_duration=audio.duration, chaos_factor=0.3)
 
 
-def _merge_edl(edl_llm: dict, edl_rule: dict) -> dict:
-    """Merge LLM EDL with rule-based fallback entries where LLM is sparse."""
-    llm_entries  = edl_llm.get("entries", [])
-    rule_entries = edl_rule.get("entries", [])
-    if len(llm_entries) >= len(rule_entries) * 0.7:
-        return edl_llm
-    merged = llm_entries + rule_entries[len(llm_entries):]
-    total  = merged[-1]["audio_end"] if merged else 0
-    return {"entries": merged, "total_duration": round(total, 3)}
+# ─────────────────────────────────────────────────────────────────────────────
+# CANDIDATE MAPPING
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _map_candidates(
+    audio: AudioAnalysis,
+    library: VideoLibrary,
+    chaos_factor: float
+) -> Dict[str, List[VideoClipSegment]]:
+    ENERGY_MAP = {
+        "intro":     (0.0, 0.45), "verse":     (0.2, 0.60),
+        "buildup":   (0.4, 0.80), "drop":      (0.65, 1.0),
+        "chorus":    (0.55, 1.0), "breakdown": (0.0, 0.35),
+        "outro":     (0.0, 0.40),
+    }
+    MOOD_MAP = {
+        "intro":     ["static", "serene", "moody", "neutral"],
+        "verse":     ["neutral", "moody", "static"],
+        "buildup":   ["intense", "neutral", "chaotic"],
+        "drop":      ["intense", "chaotic", "bright"],
+        "chorus":    ["intense", "bright", "chaotic"],
+        "breakdown": ["serene", "static", "moody"],
+        "outro":     ["serene", "moody", "static"],
+    }
+    result = {}
+    all_clips = library.clips
+    for label, (e_min, e_max) in ENERGY_MAP.items():
+        moods   = MOOD_MAP.get(label, [])
+        primary = [c for c in all_clips
+                   if e_min <= c.energy <= e_max and any(m in c.mood_tags for m in moods)]
+        second  = [c for c in all_clips if e_min <= c.energy <= e_max and c not in primary]
+        tertiary= [c for c in all_clips if c not in primary and c not in second]
+        pool = primary[:]
+        if chaos_factor > 0.3: pool += second[:max(1, int(len(second)*chaos_factor))]
+        if chaos_factor > 0.6: pool += tertiary[:max(1, int(len(tertiary)*(chaos_factor-0.5)))]
+        result[label] = pool or all_clips
+    return result
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RULE-BASED FALLBACK
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _rule_based_edl(
+    audio: AudioAnalysis,
+    library: VideoLibrary,
+    sorted_clips: List[VideoClipSegment],
+    candidate_map: Dict,
+    chaos_factor: float,
+    target_duration: float,
+    user_prompt: Optional[str],
+    linearity: float,
+    transition_style: str = "dissolve",
+    vfx_list: List[str] = None,
+) -> EditDecisionList:
+    if user_prompt:
+        print("[sync_agent] Rule-based: user directive logged (requires LLM for full effect).")
+    vfx_list = vfx_list or []
+
+    # Section-boundary transitions: slow if energy < 0.5, cut if energy >= 0.5
+    SLOW_SECTION_LABELS = {"intro", "outro", "breakdown"}
+
+    CUTS_PER_BEAT = {"high": 1, "mid": 2, "low": 4}
+    entries:       List[EDLEntry] = []
+    beat_times   = [b.timestamp for b in audio.beats]
+    all_clips    = library.clips or sorted_clips
+
+    if not all_clips:
+        return EditDecisionList(entries=[], total_duration=target_duration, chaos_factor=chaos_factor)
+
+    anchor = min(all_clips, key=lambda c: abs(c.energy - 0.4))
+    peak   = max(all_clips, key=lambda c: c.energy)
+
+    seq_pointer      = 0
+    consecutive_same = 0
+    last_file        = None
+    prev_section     = None
+
+    for seg in audio.segments:
+        if seg.start >= target_duration:
+            break
+        seg_beats = [t for t in beat_times
+                     if seg.start <= t < min(seg.end, target_duration)]
+        if not seg_beats:
+            seg_beats = [seg.start]
+
+        energy_tier = "high" if seg.energy > 0.6 else ("low" if seg.energy < 0.3 else "mid")
+        step        = CUTS_PER_BEAT.get(energy_tier, 2)
+        cut_points  = seg_beats[::step]
+        pool        = candidate_map.get(seg.label, all_clips)
+
+        section_changed = (prev_section != seg.label)
+        prev_section    = seg.label
+
+        for i, cut_time in enumerate(cut_points):
+            audio_end = (cut_points[i + 1] if i + 1 < len(cut_points)
+                         else min(seg.end, target_duration))
+            if cut_time >= target_duration:
+                break
+
+            # —— Clip selection (linearity-aware) ——
+            use_sequential = random.random() < linearity
+
+            if seg.label in ("intro", "outro") and i == 0:
+                clip = anchor
+            elif peak and seg.label in ("drop", "chorus") and seg.energy > 0.7 and i == 0:
+                clip = peak
+            elif use_sequential and sorted_clips:
+                clip = sorted_clips[seq_pointer % len(sorted_clips)]
+                seq_pointer += 1
+            elif random.random() < chaos_factor:
+                clip = random.choice(all_clips)
+            else:
+                filtered = [c for c in pool if c.source_file != last_file] or pool
+                clip = random.choice(filtered)
+
+            # Variety enforcement
+            if clip.source_file == last_file:
+                consecutive_same += 1
+            else:
+                consecutive_same = 0
+            last_file = clip.source_file
+
+            if consecutive_same >= 3 and linearity < 0.9:
+                alt = [c for c in all_clips if c.source_file != last_file]
+                if alt:
+                    clip = random.choice(alt)
+                    consecutive_same = 0
+
+            clip_dur  = min(audio_end - cut_time, clip.end - clip.start)
+            clip_copy = clip.model_copy(update={
+                "start": clip.start,
+                "end":   min(clip.end, clip.start + clip_dur)
+            })
+
+            # —— Transition assignment ——
+            # First clip always cut; section boundary gets transition_style;
+            # slow/emotional sections get transition_style; fast gets cut.
+            t_in  = "cut"
+            t_dur = 0.3
+            if len(entries) > 0:
+                if section_changed and i == 0:
+                    if seg.label in SLOW_SECTION_LABELS or seg.energy < 0.4:
+                        t_in  = transition_style
+                        t_dur = 0.5
+                    elif seg.energy >= 0.6:
+                        t_in  = "fadeblack" if transition_style != "fadeblack" else "cut"
+                        t_dur = 0.2
+
+            # —— VFX effects ——
+            effects = []
+            if len(entries) > 0:  # no effects on first clip
+                if any(abs(t - cut_time) < 0.1 for t in audio.sub_bass_hits):
+                    fx = "zoom_pulse"
+                    if not vfx_list or fx in vfx_list:
+                        effects.append(fx)
+                if any(abs(t - cut_time) < 0.05 for t in audio.transient_hits):
+                    fx = "flash"
+                    if not vfx_list or fx in vfx_list:
+                        effects.append(fx)
+                if seg.label == "drop" and seg.energy > 0.75 and i == 0:
+                    ca = "glitch" if (vfx_list and "glitch" in vfx_list) else "chromatic_aberration"
+                    if not vfx_list or ca in vfx_list:
+                        effects = [ca]
+                # Add a VFX pack effect to some clips based on section
+                if vfx_list and not effects:
+                    lut_effects = [v for v in vfx_list if v.startswith("lut_")]
+                    atmo_effects = [v for v in vfx_list if v in ("vignette", "bloom", "halation", "glitch")]
+                    if lut_effects and random.random() < 0.4:
+                        effects.append(random.choice(lut_effects))
+                    elif atmo_effects and random.random() < 0.25:
+                        effects.append(random.choice(atmo_effects))
+
+            entries.append(EDLEntry(
+                clip=clip_copy,
+                audio_start=cut_time,
+                audio_end=audio_end,
+                clip_playback_speed=1.0,
+                effects=effects,
+                transition_in=t_in,
+                transition_duration=t_dur,
+            ))
+
+    return EditDecisionList(
+        entries=entries,
+        total_duration=target_duration,
+        chaos_factor=chaos_factor,
+    )

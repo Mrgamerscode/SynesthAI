@@ -1,324 +1,289 @@
-import os
-import sys
+"""
+sync_agent/main.py  v9  (100% local: CLIP + MediaPipe + Ollama)
+
+Key fixes over v8:
+  - Properly constructs AudioAnalysis / VideoLibrary Pydantic objects from
+    raw Redis dicts, eliminating the 'unhashable type: dict' crash.
+  - Removed ALL Gemini / OpenAI dependencies.
+  - llm_client.py now routes through local Ollama (http://ollama:11434).
+  - CLIP prompt scoring injected into clip summaries before Ollama sees them.
+  - Clip overrides from v8 are preserved.
+"""
 import json
+import sys
 import time
-import random
+import traceback
+import os
+
 import redis
 
+# Shared schemas live one level up via PYTHONPATH or the /data volume symlink.
+sys.path.insert(0, "/app")
+sys.path.insert(0, "/data")
+
+from shared.schemas import (
+    AudioAnalysis, BeatEvent, AudioSegment,
+    VideoLibrary, VideoClipSegment,
+    EDLEntry, EditDecisionList,
+    ClipOverride,
+)
+from syncer import build_edl
+from llm_client import llm_available, wait_for_ollama
+
+# ── Redis ─────────────────────────────────────────────────────────────────
 REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379")
+r = redis.from_url(REDIS_URL, decode_responses=True)
 
 
-def get_redis():
-    return redis.from_url(REDIS_URL, socket_timeout=None, socket_connect_timeout=10)
+# ── Pydantic builders ────────────────────────────────────────────────────────
 
-
-def _unwrap(val):
-    """Redis result values may be wrapped in {"result": ...} or be the raw value."""
-    if isinstance(val, dict) and "result" in val:
-        return val["result"]
-    return val
-
-
-def to_float(v, default=0.5):
-    """Coerce string config values like 'moderate' to floats."""
-    if isinstance(v, (int, float)):
-        return float(v)
-    mapping = {"low": 0.2, "moderate": 0.5, "medium": 0.5, "high": 0.8, "none": 0.0}
-    if isinstance(v, str):
-        return mapping.get(v.lower().strip(), default)
-    return default
-
-
-def adapt_video_for_syncer(video_result):
-    """
-    syncer.py expects: {filename: {duration, motion_score, ...}, ...}
-    video_agent returns: {videos: [{path, duration, ...}, ...]}
-    Returns (adapted_dict, name_to_path) where name_to_path maps
-    basename -> full path for resolving syncer string clips later.
-    """
-    videos = video_result.get("videos", [])
-    out = {}
-    name_to_path = {}
-    for v in videos:
-        path = v.get("path", "")
-        name = os.path.basename(path)
-        out[name] = {
-            "duration": float(v.get("duration", 0)),
-            "motion_score": float(v.get("motion_score", 0.5)),
-            "brightness": float(v.get("brightness", 0.5)),
-            "path": path,
-        }
-        name_to_path[name] = path
-    return out, name_to_path
-
-
-def make_clip_segment(clip: dict) -> dict:
-    """
-    Build a VideoClipSegment dict matching the renderer's pydantic schema.
-    Schema fields: source_file (str), start (float), end (float)
-    """
-    return {
-        "source_file": clip.get("source_file", clip.get("path", "")),
-        "start": float(clip.get("start", 0.0)),
-        "end": float(clip.get("end", clip.get("duration", 0.0))),
-    }
-
-
-def try_syncer_build_edl(audio_data, video_data, config):
-    """
-    Attempt to call syncer.py's build_edl.
-    Returns (edl_dict, name_to_path) or raises.
-    edl_dict is the raw EDL with entries/total_duration at the top level.
-    """
-    sys.path.insert(0, "/app")
-    from syncer import build_edl  # noqa: PLC0415
-
-    adapted_video, name_to_path = adapt_video_for_syncer(video_data)
-
-    # syncer.py's build_edl signature:
-    #   build_edl(audio_data, video_data, config, transition_style, vfx_pack)
-    # Pass chaos/density/linearity inside the config dict.
-    syncer_config = dict(config)
-    syncer_config.setdefault("chaos_factor", to_float(config.get("chaos_factor", 0.5)))
-    syncer_config.setdefault("cut_density", to_float(config.get("cut_density", 0.5)))
-    syncer_config.setdefault("linearity", to_float(config.get("linearity", 0.75)))
-    syncer_config.setdefault("effect_intensity", to_float(config.get("effect_intensity", 0.5)))
-
-    raw = build_edl(
-        audio_data=audio_data,
-        video_data=adapted_video,
-        config=syncer_config,
-    )
-
-    # syncer.py wraps result as {"status": "ok", "result": {...}}
-    # Unwrap to get the plain {"entries": [...], "total_duration": ...} dict
-    if isinstance(raw, dict) and raw.get("status") == "ok":
-        edl = raw.get("result", raw)
-    elif isinstance(raw, dict) and "entries" in raw:
-        edl = raw
-    else:
-        raise ValueError(f"Unexpected syncer output shape: {list(raw.keys()) if isinstance(raw, dict) else type(raw)}")
-
-    return edl, name_to_path
-
-
-def _fix_edl_clips(edl, name_to_path):
-    """
-    Ensure every entry's 'clip' field is a VideoClipSegment dict
-    with source_file, start, end.
-    syncer.py returns clip as a bare filename string; resolve to full path.
-    """
-    for entry in edl.get("entries", []):
-        clip = entry.get("clip", {})
-        if isinstance(clip, str):
-            # syncer returned just the filename basename
-            full_path = name_to_path.get(clip, clip)
-            entry["clip"] = {
-                "source_file": full_path,
-                "start": float(entry.get("_marker_clip_start", 0.0)),
-                "end": float(entry.get("audio_end", entry.get("audio_start", 0.0) + 1.0)),
-            }
-        elif isinstance(clip, dict):
-            if "source_file" not in clip:
-                # has 'path' or similar key
-                resolved_path = clip.get("path", "")
-                if not resolved_path and "source_file" not in clip:
-                    # try basename lookup
-                    name = os.path.basename(clip.get("path", clip.get("name", "")))
-                    resolved_path = name_to_path.get(name, name)
-                entry["clip"] = make_clip_segment({**clip, "path": resolved_path})
-            else:
-                # already correct shape — just coerce types
-                entry["clip"] = {
-                    "source_file": str(clip["source_file"]),
-                    "start": float(clip.get("start", 0.0)),
-                    "end": float(clip.get("end", clip.get("duration", 0.0))),
-                }
-    return edl
-
-
-def fallback_edl(audio_data, video_data, config):
-    """
-    Rule-based fallback EDL that produces VideoClipSegment-compatible entries.
-    Uses the renderer schema: {source_file, start, end}
-    """
-    beats = audio_data.get("beats", [])
-    total_duration = float(audio_data.get("duration", 30.0))
-    clips = video_data.get("clips", video_data.get("videos", []))
-
-    if not clips:
-        raise RuntimeError("No video clips available for EDL")
-
-    density = to_float(config.get("cut_density", 0.5))
-    chaos = to_float(config.get("chaos_factor", 0.5))
-    effect_intensity = to_float(config.get("effect_intensity", 0.5))
-
-    # Determine cut points from beats
-    beat_times = []
-    for b in beats:
+def _build_audio(data: dict) -> AudioAnalysis:
+    """Convert raw dict from audio_agent Redis result into AudioAnalysis."""
+    def _beat(b):
         if isinstance(b, dict):
-            t = b.get("timestamp", b.get("time", None))
-            if t is not None:
-                beat_times.append(float(t))
-        elif isinstance(b, (int, float)):
-            beat_times.append(float(b))
+            return BeatEvent(
+                timestamp=float(b.get("timestamp", 0)),
+                strength=float(b.get("strength", 0.5)),
+                beat_number=int(b.get("beat_number", 1)),
+                bar_number=int(b.get("bar_number", 1)),
+            )
+        return BeatEvent(timestamp=float(b), strength=0.5)
 
-    # Thin beats based on density
-    skip = max(1, int(round(1.0 / max(density, 0.01))))
-    cut_times = [0.0] + beat_times[::skip]
-    if not cut_times or cut_times[-1] < total_duration - 0.5:
-        cut_times.append(total_duration)
+    def _seg(s):
+        return AudioSegment(
+            label=str(s.get("label", "verse")),
+            start=float(s.get("start", 0)),
+            end=float(s.get("end", 30)),
+            energy=float(s.get("energy", 0.5)),
+            valence=float(s.get("valence", 0.5)),
+            tempo=float(s.get("tempo", 120)),
+        )
 
-    # Effect palette based on intensity
-    if effect_intensity >= 0.7:
-        fx_pool = ["zoom_pulse", "flash", "chromatic_aberration", "glitch", "sat_surge"]
-    elif effect_intensity >= 0.4:
-        fx_pool = ["color_warm", "color_cool", "vignette", "bloom", "motion_blur"]
-    else:
-        fx_pool = ["desaturate", "vignette", "color_cool"]
-
-    transition_pool = ["fade", "dissolve", "wipeleft", "wiperight", "cut"]
-
-    entries = []
-    clip_index = 0
-    rng = random.Random(42 + int(chaos * 100))
-
-    for i, audio_start in enumerate(cut_times[:-1]):
-        audio_end = cut_times[i + 1]
-        seg_dur = audio_end - audio_start
-        if seg_dur <= 0:
-            continue
-
-        # Pick a clip, cycle with optional chaos shuffle
-        if chaos > 0.6:
-            clip = rng.choice(clips)
-        else:
-            clip = clips[clip_index % len(clips)]
-            clip_index += 1
-
-        clip_path = clip.get("path", "")
-        clip_total = float(clip.get("duration", seg_dur))
-        max_start = max(0.0, clip_total - seg_dur)
-        clip_start = rng.uniform(0, max_start) if chaos > 0.3 else 0.0
-        clip_end = clip_start + seg_dur
-
-        # Effects
-        effects = []
-        if rng.random() < effect_intensity:
-            effects = [rng.choice(fx_pool)]
-
-        # Transition
-        if i == 0:
-            transition = "cut"
-        elif rng.random() < chaos:
-            transition = rng.choice(transition_pool)
-        else:
-            transition = "cut"
-
-        entries.append({
-            "clip": {
-                "source_file": clip_path,
-                "start": round(clip_start, 4),
-                "end": round(clip_end, 4),
-            },
-            "audio_start": round(audio_start, 4),
-            "audio_end": round(audio_end, 4),
-            "clip_playback_speed": 1.0,
-            "effects": effects,
-            "transition_in": transition if transition != "cut" else "cut",
-            "transition_duration": 0.3 if transition != "cut" else 0.0,
-        })
-
-    return {
-        "entries": entries,
-        "total_duration": round(total_duration, 4),
-    }
-
-
-def process_job(r, job_id, config):
-    print(f"[sync_agent] Building EDL for job {job_id}", flush=True)
-
-    audio_key = config.get("audio_result_key", f"result:audio:{job_id}")
-    video_key = config.get("video_result_key", f"result:video:{job_id}")
-
-    raw_audio = r.get(audio_key)
-    raw_video = r.get(video_key)
-
-    if raw_audio is None:
-        raise RuntimeError(f"Audio result not found: {audio_key}")
-    if raw_video is None:
-        raise RuntimeError(f"Video result not found: {video_key}")
-
-    audio_data = _unwrap(json.loads(raw_audio))
-    video_data = _unwrap(json.loads(raw_video))
-
-    # Try syncer.py first; fall back to rule-based on any failure
-    used_syncer = False
-    edl = None
-    name_to_path = {}
-
-    try:
-        edl, name_to_path = try_syncer_build_edl(audio_data, video_data, config)
-        edl = _fix_edl_clips(edl, name_to_path)
-        used_syncer = True
-        print(f"[sync_agent] syncer.py OK — {len(edl.get('entries', []))} entries", flush=True)
-    except Exception as e:
-        print(f"[sync_agent] syncer.py failed ({e}), using rule-based fallback", flush=True)
-        edl = fallback_edl(audio_data, video_data, config)
-
-    entries = edl.get("entries", [])
-    source = "syncer" if used_syncer else "fallback"
-    print(f"[sync_agent] EDL ({source}): {len(entries)} entries", flush=True)
-
-    result = {"result": edl}
-    edl_key = config.get("edl_result_key", f"result:sync:{job_id}")
-    r.set(edl_key, json.dumps(result))
-
-    # Push to renderer queue
-    render_payload = dict(config)
-    render_payload["job_id"] = job_id
-    render_payload["edl_result_key"] = edl_key
-
-    # renderer/main.py expects singular 'audio_path'; config carries 'audio_paths' (list)
-    if "audio_path" not in render_payload:
-        ap = render_payload.get("audio_paths", [])
-        if isinstance(ap, list) and ap:
-            render_payload["audio_path"] = ap[0]
-        elif isinstance(ap, str) and ap:
-            render_payload["audio_path"] = ap
-
-    r.rpush("jobs:render", json.dumps(render_payload))
-    r.set(f"job:status:{job_id}", "sync_done")
-
-    print(
-        f"[sync_agent] ✓ job {job_id} — {len(entries)} EDL entries, "
-        f"duration={edl.get('total_duration', '?')}s",
-        flush=True,
+    return AudioAnalysis(
+        duration=float(data.get("duration", 60)),
+        global_tempo=float(data.get("global_tempo", data.get("tempo", 120))),
+        beats=[_beat(b) for b in data.get("beats", [])],
+        sub_bass_hits=[float(x) for x in data.get("sub_bass_hits", [])],
+        transient_hits=[float(x) for x in data.get("transient_hits", [])],
+        segments=[_seg(s) for s in data.get("segments", [])],
     )
 
 
-def main():
-    r = get_redis()
-    print("[sync_agent] Connected to Redis. Listening for jobs...", flush=True)
-    while True:
-        try:
-            item = r.blpop("jobs:sync", timeout=0)
-            if item is None:
-                continue
-            _, raw = item
-            config = json.loads(raw)
-            job_id = config.get("job_id", "unknown")
-            r.set(f"job:status:{job_id}", "sync_processing")
-            try:
-                process_job(r, job_id, config)
-            except Exception as e:
-                print(f"[sync_agent] ERROR job {job_id}: {e}", flush=True)
-                r.set(f"job:status:{job_id}", "failed")
-                r.set(f"job:error:{job_id}", str(e))
-        except Exception as e:
-            print(f"[sync_agent] loop error: {e}", flush=True)
-            time.sleep(2)
+def _build_video(data: dict) -> VideoLibrary:
+    """Convert raw dict from video_agent Redis result into VideoLibrary."""
+    raw_clips = []
+    for video in data.get("videos", []):
+        src = video.get("path", "")
+        for clip in video.get("clips", []):
+            if not clip.get("source_file"):
+                clip = dict(clip, source_file=src)
+            raw_clips.append(clip)
+    clips = []
+    for c in raw_clips:
+        if not isinstance(c, dict):
+            continue
+        clips.append(VideoClipSegment(
+            source_file=str(c.get("source_file", "")),
+            start=float(c.get("start", 0)),
+            end=float(c.get("end", 1)),
+            energy=float(c.get("energy", 0.5)),
+            motion_intensity=float(c.get("motion_intensity", 0.5)),
+            color_temperature=float(c.get("color_temperature", 6000)),
+            dominant_hue=str(c.get("dominant_hue", "neutral")),
+            mood_tags=list(c.get("mood_tags", [])),
+            # v2 fields (populated by new video_agent, empty list/dict otherwise)
+            clip_embedding=list(c.get("clip_embedding", [])),
+            pose_motion=dict(c.get("pose_motion", {})),
+        ))
+    return VideoLibrary(clips=clips)
 
+
+# ── Clip overrides ─────────────────────────────────────────────────────────────
+
+def _apply_clip_overrides(
+    edl: EditDecisionList,
+    overrides: list,
+    library: VideoLibrary,
+) -> EditDecisionList:
+    """Replace EDL entries that fall within a pinned override window."""
+    if not overrides:
+        return edl
+
+    parsed = []
+    for ov in overrides:
+        try:
+            if isinstance(ov, dict):
+                co = ClipOverride(**ov)
+            elif isinstance(ov, ClipOverride):
+                co = ov
+            else:
+                continue
+            parsed.append(co)
+        except Exception as e:
+            print(f"[sync_agent] Bad override: {e}", flush=True)
+
+    if not parsed:
+        return edl
+
+    new_entries = []
+    for entry in edl.entries:
+        override = next(
+            (o for o in parsed
+             if o.audio_start <= entry.audio_start < o.audio_end),
+            None,
+        )
+        if override:
+            # Find best matching clip in library
+            match = next(
+                (c for c in library.clips
+                 if os.path.basename(c.source_file) == os.path.basename(override.source_file)),
+                None,
+            )
+            if match:
+                seg_dur = entry.audio_end - entry.audio_start
+                clip_copy = match.model_copy(update={
+                    "start": match.start + override.clip_start,
+                    "end":   match.start + override.clip_start + seg_dur,
+                })
+                entry = EDLEntry(
+                    clip=clip_copy,
+                    audio_start=entry.audio_start,
+                    audio_end=entry.audio_end,
+                    clip_playback_speed=entry.clip_playback_speed,
+                    effects=entry.effects,
+                    transition_in=entry.transition_in,
+                    transition_duration=entry.transition_duration,
+                )
+                print(f"[sync_agent] Override @ {entry.audio_start:.1f}s -> "
+                      f"{os.path.basename(override.source_file)}", flush=True)
+        new_entries.append(entry)
+
+    return EditDecisionList(
+        entries=new_entries,
+        total_duration=edl.total_duration,
+        chaos_factor=edl.chaos_factor,
+    )
+
+
+# ── Job processing ──────────────────────────────────────────────────────────────
+
+def process_job(job: dict):
+    job_id  = job.get("job_id", "unknown")
+    config  = job  # all config keys are at the top level (v8 flattening)
+
+    print(f"[sync_agent] Job {job_id} received.", flush=True)
+    r.hset(f"job:{job_id}", mapping={"status": "syncing"})
+    r.delete(f"result:sync:{job_id}")  # clear stale data from any previous run
+
+    # — Fetch audio + video results from Redis —
+    audio_raw = r.get(f"result:audio:{job_id}")
+    video_raw = r.get(f"result:video:{job_id}")
+
+    if not audio_raw or not video_raw:
+        raise ValueError(
+            f"Job {job_id}: missing audio_result or video_result in Redis."
+        )
+
+    audio_data = json.loads(audio_raw)
+    video_data = json.loads(video_raw)
+
+    # — Build Pydantic objects (fixes 'unhashable type: dict' crash) —
+    audio   = _build_audio(audio_data)
+    library = _build_video(video_data)
+
+    print(f"[sync_agent] Audio: {audio.duration:.1f}s, "
+          f"{len(audio.beats)} beats, {len(audio.segments)} sections.", flush=True)
+    print(f"[sync_agent] Video library: {len(library.clips)} clips.", flush=True)
+
+    # — Overrides —
+    overrides = []
+    raw_ov = config.get("clip_overrides", "[]")
+    try:
+        overrides = json.loads(raw_ov) if isinstance(raw_ov, str) else raw_ov
+    except Exception:
+        pass
+
+    # — Build EDL via syncer (uses Ollama LLM + CLIP scoring) —
+    use_llm = llm_available()
+    if not use_llm:
+        print("[sync_agent] Ollama not ready — using rule-based EDL.", flush=True)
+
+    edl = build_edl(
+        audio=audio,
+        library=library,
+        chaos_factor=float(config.get("chaos_factor", 0.3)),
+        cut_density=str(config.get("cut_density", "medium")),
+        effect_intensity=float(config.get("effect_intensity", 0.7)),
+        style_preset=str(config.get("style_preset", "cinematic")),
+        target_duration=float(config.get("target_duration", audio.duration)),
+        use_llm=use_llm,
+        user_prompt=config.get("user_prompt") or config.get("prompt"),
+        linearity=float(config.get("linearity", 0.5)),
+        transition_style=str(config.get("transition_style", "dissolve")),
+        vfx_pack=str(config.get("vfx_pack", "")),
+    )
+
+    # — Apply clip overrides —
+    edl = _apply_clip_overrides(edl, overrides, library)
+
+    # — Serialize & push to renderer —
+    edl_dict = edl.model_dump()
+    r.hset(f"job:{job_id}", mapping={
+        "edl":    json.dumps(edl_dict),
+        "status": "synced",
+    })
+    # Store EDL where renderer expects it
+    r.set(f"result:sync:{job_id}", json.dumps({"result": edl_dict}))
+    # Build render payload with audio path
+    _audio_path = config.get("audio_path") or ""
+    if not _audio_path:
+        _ap = config.get("audio_paths", [])
+        _audio_path = _ap[0] if isinstance(_ap, list) and _ap else (str(_ap) if _ap else "")
+    r.rpush("jobs:render", json.dumps({
+        "job_id":      job_id,
+        "audio_path":  _audio_path,
+        "audio_paths": config.get("audio_paths", []),
+    }))
+    print(f"[sync_agent] Job {job_id} synced: {len(edl.entries)} EDL entries.", flush=True)
+
+
+# ── Worker loop ──────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    main()
+    print("[sync_agent] Starting (v9 — local: CLIP + MediaPipe + Ollama).", flush=True)
+
+    # Give Ollama a moment to be ready (non-blocking after timeout)
+    wait_for_ollama(retries=15, delay=4.0)
+
+    # Flush any stale entries from previous run
+    _stale = r.llen("jobs:render")
+    if _stale:
+        r.delete("jobs:render")
+        print(f"[sync_agent] Cleared {_stale} stale jobs from jobs:render queue", flush=True)
+    print("[sync_agent] Listening on jobs:sync ...", flush=True)
+    while True:
+        try:
+            try:
+                item = r.blpop("jobs:sync", timeout=5)
+            except redis.exceptions.TimeoutError:
+                continue  # normal: no job in 5s poll window (redis-py 8.x)
+            if item is None:
+                continue
+            _, payload = item
+            job = json.loads(payload)
+            process_job(job)
+        except KeyboardInterrupt:
+            print("[sync_agent] Stopped.", flush=True)
+            break
+        except Exception as exc:
+            print(f"[sync_agent] ERROR: {exc}", flush=True)
+            traceback.print_exc()
+            # Try to mark job as failed
+            try:
+                jid = json.loads(payload).get("job_id", "?")
+                r.hset(f"job:{jid}", mapping={
+                    "status": "failed",
+                    "error":  str(exc),
+                })
+            except Exception:
+                pass
