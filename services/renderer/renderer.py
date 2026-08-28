@@ -181,11 +181,12 @@ def _render_one_segment(
     clip = entry.clip
     base_dur = clip.end - clip.start
     if base_dur <= 0:
-        raise ValueError(f"Invalid clip duration: {base_dur}")
+        base_dur = 0.5  # [PATCH] clamped negative duration
 
     # Render the clip's own duration + extra content for the outgoing transition.
     # Minimum of 2 frames so xfade math never underflows.
-    render_dur = max(base_dur + extra_duration, 2.0 / fps)
+    seg_dur = max(float(entry.audio_end - entry.audio_start), base_dur)
+    render_dur = max(seg_dur + extra_duration, 2.0 / fps)
 
     speed = entry.clip_playback_speed
     for fx in entry.effects:
@@ -215,6 +216,7 @@ def _render_one_segment(
 
     cmd = [
         "ffmpeg", "-y",
+        *(["-stream_loop", "-1"] if seg_dur > base_dur else []),
         "-ss", str(clip.start),
         "-t",  str(render_dur),
         "-i",  clip.source_file,
@@ -250,9 +252,7 @@ def _build_atempo(speed: float) -> Optional[str]:
 
 def _seg_duration(entry: EDLEntry, fps: int = 30) -> float:
     """Natural clip display duration (base_dur only, no extra transition content)."""
-    d   = entry.clip.end - entry.clip.start
-    spd = entry.clip_playback_speed or 1.0
-    raw = d / spd if spd != 1.0 else d
+    raw = float(entry.audio_end - entry.audio_start)
     # Round DOWN to nearest frame (what FFmpeg actually outputs).
     frames = max(int(raw * fps), 2)
     return frames / fps
@@ -312,9 +312,9 @@ def _xfade_concat_with_audio(
 
     # Fix 2: pad final xfade output to cover total_duration.
     # Prevents freeze when xfade chain ends before audio finishes.
-    filter_parts.append(
-        f"[{last_label]tpad=stop_mode=clone:stop_duration={total_duration + 1.0:.4f}[_vpad]"
-    )
+    _tpad_f = "[{}]tpad=stop_mode=clone:stop_duration={:.4f}[_vpad]".format(
+        last_label, total_duration + 1.0)
+    filter_parts.append(_tpad_f)
     last_label = "_vpad"
 
     audio_idx = len(segment_paths)
@@ -362,6 +362,7 @@ def _concat_with_audio(
         "ffmpeg", "-y",
         "-f", "concat", "-safe", "0", "-i", concat_list,
         "-i", audio_path,
+        "-vf", f"tpad=stop_mode=clone:stop_duration={total_duration + 1.0:.4f}",
         "-map", "0:v:0", "-map", "1:a:0",
         "-c:v", "libx264", "-preset", "fast", "-crf", "20",
         "-c:a", "aac", "-b:a", "192k", "-ar", "44100",

@@ -53,7 +53,7 @@ def wait_for_ollama(retries: int = 20, delay: float = 3.0) -> bool:
 
 # ── Core call ─────────────────────────────────────────────────────────────────
 
-def call_llm(system_prompt: str, user_content: str) -> str:
+def call_llm(system_prompt: str, user_content: str, max_tokens: int = 4096) -> str:
     """
     Call Ollama chat endpoint.
     Returns raw JSON string (Ollama is always asked for JSON output).
@@ -69,7 +69,7 @@ def call_llm(system_prompt: str, user_content: str) -> str:
         "format":  "json",          # enforce JSON output mode
         "options": {
             "temperature":   0.7,
-            "num_predict":   4096,  # max tokens
+            "num_predict":   max_tokens,
         },
     }
     try:
@@ -96,10 +96,10 @@ def call_llm(system_prompt: str, user_content: str) -> str:
         raise RuntimeError(f"Ollama error: {e}")
 
 
-def call_llm_json(system_prompt: str, user_content: str) -> dict:
+def call_llm_json(system_prompt: str, user_content: str, max_tokens: int = 4096) -> dict:
     """Call Ollama and parse the response as JSON. Returns {} on parse failure."""
     try:
-        raw = call_llm(system_prompt, user_content)
+        raw = call_llm(system_prompt, user_content, max_tokens=max_tokens)
         return json.loads(raw)
     except json.JSONDecodeError as e:
         print(f"[llm_client] JSON parse error: {e}", flush=True)

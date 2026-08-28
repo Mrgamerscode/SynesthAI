@@ -227,12 +227,53 @@
     transition: width .4s; border-radius: 2px; }
   
   .divider { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
+  /* ── Presets Bar ──────────────────────────────────────────── */
+  .preset-bar { background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 16px 20px; margin-bottom: 16px; }
+  .preset-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .preset-name-input { flex: 1; min-width: 150px; background: var(--bg);
+    border: 1px solid var(--border); border-radius: 6px; color: var(--text);
+    padding: 8px 10px; font-size: 13px; font-family: inherit; }
+  .preset-name-input:focus { outline: none; border-color: var(--accent); }
+  .btn-ps { border-radius: 7px; padding: 8px 13px; font-size: 12px;
+    font-weight: 600; cursor: pointer; border: 1px solid; transition: opacity .15s; }
+  .btn-ps:hover { opacity: .8; }
+  .btn-ps-save  { background: rgba(124,92,191,.2); border-color: var(--accent); color: var(--accent); }
+  .btn-ps-export{ background: rgba(212,160,23,.12); border-color: var(--tag-anchor); color: var(--tag-anchor); }
+  .btn-ps-load  { background: rgba(76,175,114,.12); border-color: var(--success); color: var(--success);
+    position: relative; }
+  .btn-ps-load input[type=file] { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; }
+  .preset-list  { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .preset-chip  { display: inline-flex; align-items: center; background: rgba(255,255,255,.04);
+    border: 1px solid var(--border); border-radius: 20px; font-size: 12px; overflow: hidden; }
+  .preset-chip-name { padding: 5px 10px; cursor: pointer; color: var(--text); }
+  .preset-chip-name:hover { color: var(--accent); }
+  .preset-chip-btn  { padding: 5px 7px; color: var(--muted); cursor: pointer;
+    border-left: 1px solid var(--border); line-height: 1; }
+  .preset-chip-btn:hover { color: var(--accent); }
+  .preset-chip-btn.del:hover { color: var(--danger); }
+  .preset-empty { font-size: 11px; color: var(--muted); margin-top: 8px; }
 </style>
 </head>
 <body>
 <div class="app">
   <h1>SynesthAI ✦</h1>
   <p class="subtitle">Audio-tactile synesthesia engine — AI-driven music video generation</p>
+
+  <!-- PRESETS -->
+  <div class="preset-bar">
+    <div class="section-title" style="margin-bottom:10px">💾 Presets</div>
+    <div class="preset-row">
+      <input type="text" class="preset-name-input" id="preset-name" placeholder="Preset name…">
+      <button class="btn-ps btn-ps-save" onclick="savePreset(event)">💾 Save</button>
+      <button class="btn-ps btn-ps-export" onclick="exportPresetJson()">⬇ Export JSON</button>
+      <label class="btn-ps btn-ps-load">📂 Load JSON
+        <input type="file" accept=".json" onchange="loadPresetFile(this)">
+      </label>
+    </div>
+    <div class="preset-list" id="preset-list"></div>
+    <div class="preset-empty" id="preset-empty">No saved presets yet — tweak your settings and hit Save.</div>
+  </div>
 
   <!-- FILES -->
   <div class="section">
@@ -400,6 +441,165 @@
 </div>
 
 <script>
+
+// ─── Preset Save / Load ──────────────────────────────────────────────────────
+const PRESET_KEY = 'synesthai_presets';
+
+/** Snapshot every saveable form field into a plain object. */
+function collectConfig(name) {
+  return {
+    name:             name || 'Untitled',
+    version:          1,
+    saved:            new Date().toISOString(),
+    prompt:           document.getElementById('prompt').value,
+    style_preset:     document.getElementById('style_preset').value,
+    cut_density:      document.getElementById('cut_density').value,
+    chaos_factor:     parseFloat(document.getElementById('chaos_factor').value),
+    effect_intensity: parseFloat(document.getElementById('effect_intensity').value),
+    linearity:        parseInt(document.getElementById('linearity').value),
+    target_duration:  document.getElementById('target_duration').value,
+    transition_style: document.getElementById('transition_style').value,
+    resolution:       document.getElementById('resolution').value,
+    vfx:              [...document.querySelectorAll('.vfx-check:checked')].map(c => c.value),
+    overrides:        JSON.parse(JSON.stringify(sectionOverrides)),
+    markers:          JSON.parse(JSON.stringify(markerData)),
+  };
+}
+
+/** Restore all form fields from a saved config object. */
+function applyConfig(cfg) {
+  if (!cfg || cfg.version !== 1) { alert('Invalid or incompatible preset (version mismatch).'); return; }
+  const set = (id, val) => { const el = document.getElementById(id); if (el != null) el.value = val; };
+  set('prompt',           cfg.prompt || '');
+  set('style_preset',     cfg.style_preset);
+  set('cut_density',      cfg.cut_density);
+  set('chaos_factor',     cfg.chaos_factor);
+  set('effect_intensity', cfg.effect_intensity);
+  set('linearity',        cfg.linearity);
+  set('target_duration',  cfg.target_duration);
+  set('transition_style', cfg.transition_style);
+  set('resolution',       cfg.resolution);
+  // Sync slider display labels
+  const cv = document.getElementById('chaos-val');    if (cv)  cv.textContent  = cfg.chaos_factor;
+  const ev = document.getElementById('effect-val');   if (ev)  ev.textContent  = cfg.effect_intensity;
+  const lv = document.getElementById('linearity-val');if (lv)  lv.textContent  = cfg.linearity;
+  // VFX checkboxes
+  document.querySelectorAll('.vfx-check').forEach(c => { c.checked = (cfg.vfx || []).includes(c.value); });
+  // Section overrides (overwrite in-place so existing refs stay valid)
+  sectionOverrides.length = 0;
+  (cfg.overrides || []).forEach(o => sectionOverrides.push(o));
+  if (sectionOverrides.length > 0) showOverridePanel(); else renderOverrideList();
+  // Markers (numeric data only — File objects can't be serialised, but positions/tags are kept)
+  Object.keys(markerData).forEach(k => delete markerData[k]);
+  Object.assign(markerData, JSON.parse(JSON.stringify(cfg.markers || {})));
+}
+
+/** Save current settings as a named preset to localStorage. */
+function savePreset(event) {
+  const name = document.getElementById('preset-name').value.trim() || 'Untitled';
+  const cfg  = collectConfig(name);
+  const presets = JSON.parse(localStorage.getItem(PRESET_KEY) || '[]');
+  const idx = presets.findIndex(p => p.name === name);
+  if (idx !== -1) presets[idx] = cfg; else presets.unshift(cfg);
+  localStorage.setItem(PRESET_KEY, JSON.stringify(presets));
+  renderPresets();
+  // Brief button feedback
+  const btn = event && event.currentTarget;
+  if (btn) { const orig = btn.textContent; btn.textContent = '✓ Saved!'; setTimeout(() => btn.textContent = orig, 1500); }
+}
+
+/** Load a named preset from localStorage and apply it. */
+function loadPreset(name) {
+  const presets = JSON.parse(localStorage.getItem(PRESET_KEY) || '[]');
+  const cfg = presets.find(p => p.name === name);
+  if (!cfg) return;
+  applyConfig(cfg);
+  document.getElementById('preset-name').value = name;
+}
+
+/** Remove a preset from localStorage. */
+function deletePreset(name) {
+  const presets = JSON.parse(localStorage.getItem(PRESET_KEY) || '[]').filter(p => p.name !== name);
+  localStorage.setItem(PRESET_KEY, JSON.stringify(presets));
+  renderPresets();
+}
+
+/** Export the CURRENT form state (not a saved preset) as a JSON file download. */
+function exportPresetJson() {
+  const name = document.getElementById('preset-name').value.trim() || 'synesthai-preset';
+  const cfg  = collectConfig(name);
+  const blob = new Blob([JSON.stringify(cfg, null, 2)], { type: 'application/json' });
+  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob),
+    download: name.replace(/[^a-z0-9_-]/gi, '_') + '.json' });
+  a.click(); URL.revokeObjectURL(a.href);
+}
+
+/** Export a single saved preset chip as a JSON file download. */
+function exportSinglePreset(name) {
+  const presets = JSON.parse(localStorage.getItem(PRESET_KEY) || '[]');
+  const cfg = presets.find(p => p.name === name);
+  if (!cfg) return;
+  const blob = new Blob([JSON.stringify(cfg, null, 2)], { type: 'application/json' });
+  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob),
+    download: name.replace(/[^a-z0-9_-]/gi, '_') + '.json' });
+  a.click(); URL.revokeObjectURL(a.href);
+}
+
+/** Load settings from a .json preset file chosen by the user. */
+function loadPresetFile(input) {
+  const file = input.files[0]; if (!file) return;
+  const reader = new FileReader();
+  reader.onload = e => {
+    try {
+      const cfg = JSON.parse(e.target.result);
+      applyConfig(cfg);
+      document.getElementById('preset-name').value = cfg.name || 'Imported';
+      // Also persist to localStorage so it appears in the chip list
+      const presets = JSON.parse(localStorage.getItem(PRESET_KEY) || '[]');
+      const idx = presets.findIndex(p => p.name === cfg.name);
+      if (idx !== -1) presets[idx] = cfg; else presets.unshift(cfg);
+      localStorage.setItem(PRESET_KEY, JSON.stringify(presets));
+      renderPresets();
+    } catch (err) { alert('Could not parse preset file: ' + err.message); }
+  };
+  reader.readAsText(file);
+  input.value = ''; // reset so same file can be re-loaded
+}
+
+/** Render the row of saved preset chips using DOM (avoids all escaping issues). */
+function renderPresets() {
+  const list  = document.getElementById('preset-list');
+  const empty = document.getElementById('preset-empty');
+  const presets = JSON.parse(localStorage.getItem(PRESET_KEY) || '[]');
+  empty.style.display = presets.length === 0 ? 'block' : 'none';
+  list.innerHTML = '';
+  presets.forEach(p => {
+    const ts = p.saved ? ' · ' + new Date(p.saved).toLocaleDateString() : '';
+    const chip = document.createElement('div');
+    chip.className = 'preset-chip';
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'preset-chip-name';
+    nameSpan.textContent = p.name;
+    nameSpan.title = 'Load' + ts;
+    nameSpan.onclick = () => loadPreset(p.name);
+    const exportSpan = document.createElement('span');
+    exportSpan.className = 'preset-chip-btn';
+    exportSpan.textContent = '\u2b07';
+    exportSpan.title = 'Export JSON';
+    exportSpan.onclick = () => exportSinglePreset(p.name);
+    const delSpan = document.createElement('span');
+    delSpan.className = 'preset-chip-btn del';
+    delSpan.textContent = '\u2715';
+    delSpan.title = 'Delete';
+    delSpan.onclick = () => deletePreset(p.name);
+    chip.append(nameSpan, exportSpan, delSpan);
+    list.appendChild(chip);
+  });
+}
+
+// Render saved presets on page load
+document.addEventListener('DOMContentLoaded', renderPresets);
+
 // ─── State ───────────────────────────────────────────────────────────────────
 const audioFiles = [];
 const sectionOverrides = [];  // {audioStart, audioEnd, sourceFile, clipStart, note}

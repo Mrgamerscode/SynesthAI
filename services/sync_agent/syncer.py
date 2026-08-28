@@ -276,7 +276,7 @@ def _llm_edl_pass(
 
     _scores = clip_scores or [0.5] * len(sorted_clips)
     clip_summaries = []
-    for i, c in enumerate(sorted_clips[:25]):
+    for i, c in enumerate(sorted_clips[:20]):
         pm = c.pose_motion or {}
         entry = {
             "id":         i,
@@ -373,7 +373,7 @@ def _llm_edl_pass(
     }
     brief_user += directive_block
     brief_user += f"\n\nReturn JSON matching: {json.dumps(brief_schema)}"
-    director_brief = call_llm_json(DIRECTOR_BRIEF_SYSTEM, brief_user)
+    director_brief = call_llm_json(DIRECTOR_BRIEF_SYSTEM, brief_user, max_tokens=2048)
     print(f"[sync_agent] Throughline: '{director_brief.get('visual_throughline','N/A')[:80]}'")
 
     # ── Stage 1: Structure Interpreter ───────────────────────────────────
@@ -410,21 +410,22 @@ def _llm_edl_pass(
     }
     plan_user += directive_block
     plan_user += f"\n\nReturn JSON matching: {json.dumps(plan_schema)}"
-    editorial_plan = call_llm_json(STRUCTURE_INTERPRETER_SYSTEM, plan_user)
+    editorial_plan = call_llm_json(STRUCTURE_INTERPRETER_SYSTEM, plan_user, max_tokens=2048)
     print(f"[sync_agent] Arc: '{editorial_plan.get('emotional_arc','N/A')[:80]}'")
 
     # ── Stage 2: EDL Generator ──────────────────────────────────────────
     print("[sync_agent] Stage 2: EDL generation...")
-    beat_grid = [round(b.timestamp, 3) for b in audio.beats[:60]]
+    beat_grid = [round(b.timestamp, 3) for b in audio.beats[:15]]
 
     # Slim editorial plan for Stage 2 to stay within Ollama context limit
     _slim_plan = {
         "emotional_arc": editorial_plan.get("emotional_arc", ""),
-        "section_plans": editorial_plan.get("section_plans", [])[:6],
+        "section_plans": editorial_plan.get("section_plans", [])[:3],
         "key_moments":   editorial_plan.get("key_moments",   [])[:4],
     }
+    _slim_brief = {k: director_brief.get(k) for k in ("visual_throughline", "anchor_clip_id", "peak_clip_id", "linearity_applied")}
     edl_user = json.dumps({
-        "director_brief":          director_brief,
+        "director_brief":          _slim_brief,
         "editorial_plan":          _slim_plan,
         "beat_grid":               beat_grid,
         "clip_library":            clip_summaries,
@@ -446,14 +447,24 @@ def _llm_edl_pass(
             "playback_speed":     1.0,
             "transition_in":      "cut",
             "transition_duration": 0.3,
-            "reasoning":          "anchor clip opens the video",
+    
         }]
     }
     edl_user += directive_block
     edl_user += f"\n\nReturn JSON matching: {json.dumps(edl_schema)}"
-    raw_edl = call_llm_json(EDL_GENERATOR_SYSTEM, edl_user)
+    raw_edl = call_llm_json(EDL_GENERATOR_SYSTEM, edl_user, max_tokens=1600)
     print(f"[sync_agent] Raw EDL entries: {len(raw_edl.get('edl', []))}")
-
+        # ── Coverage guard: scale EDL to span full audio duration ────────────
+    _edl_list = raw_edl.get("edl", [])
+    if _edl_list:
+        _covered = max(float(e.get("audio_end", 0)) for e in _edl_list)
+        if _covered < audio.duration * 0.95:
+            _scale = audio.duration / max(_covered, 0.01)
+            for _e in _edl_list:
+                _e["audio_start"] = round(float(_e.get("audio_start", 0)) * _scale, 3)
+                _e["audio_end"]   = round(float(_e.get("audio_end",   0)) * _scale, 3)
+            print(f"[sync_agent] EDL coverage scaled {_covered:.1f}s -> {audio.duration:.1f}s (x{_scale:.3f})")
+    # ─────────────────────────────────────────────────────────────────────
     # ── Stage 3: Effect Selector ──────────────────────────────────────────
     print("[sync_agent] Stage 3: Effect selection...")
     fx_user = json.dumps({
@@ -485,7 +496,7 @@ def _llm_edl_pass(
     }
     fx_user += directive_block
     fx_user += f"\n\nReturn JSON matching: {json.dumps(fx_schema)}"
-    enriched = call_llm_json(EFFECT_SELECTOR_SYSTEM, fx_user)
+    enriched = call_llm_json(EFFECT_SELECTOR_SYSTEM, fx_user, max_tokens=2048)
 
     return _merge_edl(raw_edl, enriched, sorted_clips, audio)
 
