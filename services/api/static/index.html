@@ -1,0 +1,1144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SynesthAI</title>
+<style>
+  :root {
+    --bg: #0d0d0f;
+    --panel: #16161a;
+    --border: #2a2a32;
+    --accent: #7c5cbf;
+    --accent2: #bf5c8a;
+    --text: #e8e6f0;
+    --muted: #6b6880;
+    --success: #4caf72;
+    --danger: #cf4f4f;
+    --tag-high: #e05555;
+    --tag-anchor: #d4a017;
+    --tag-est: #4a90d9;
+    --tag-combat: #e0873a;
+    --tag-avoid: #666;
+    --tag-cut: #5cbf7c;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: 'Segoe UI', system-ui, sans-serif; font-size: 14px; }
+  
+  .app { max-width: 960px; margin: 0 auto; padding: 24px 16px 80px; }
+  
+  h1 { font-size: 28px; font-weight: 700; letter-spacing: -0.5px; margin-bottom: 4px;
+    background: linear-gradient(90deg, var(--accent), var(--accent2)); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .subtitle { color: var(--muted); margin-bottom: 32px; font-size: 13px; }
+  
+  .section { background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 20px; margin-bottom: 16px; }
+  .section-title { font-size: 12px; font-weight: 600; text-transform: uppercase;
+    letter-spacing: 1px; color: var(--accent); margin-bottom: 14px; display: flex;
+    align-items: center; gap: 8px; }
+  .section-title svg { width: 14px; height: 14px; }
+  
+  /* Drop zones */
+  .drop-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .drop-zone { border: 2px dashed var(--border); border-radius: 8px; padding: 28px 16px;
+    text-align: center; cursor: pointer; transition: border-color .2s, background .2s;
+    position: relative; overflow: hidden; }
+  .drop-zone:hover, .drop-zone.drag-over { border-color: var(--accent); background: rgba(124,92,191,.06); }
+  .drop-zone input[type=file] { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+  .drop-icon { font-size: 28px; margin-bottom: 8px; }
+  .drop-label { font-size: 13px; color: var(--muted); }
+  .file-list { margin-top: 10px; text-align: left; }
+  .file-chip { display: inline-flex; align-items: center; gap: 6px; background: rgba(124,92,191,.15);
+    border: 1px solid var(--accent); border-radius: 20px; padding: 3px 10px 3px 8px;
+    font-size: 12px; margin: 3px; }
+  .file-chip button { background: none; border: none; color: var(--muted); cursor: pointer;
+    font-size: 14px; line-height: 1; padding: 0; }
+  
+  /* Prompt */
+  textarea { width: 100%; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 8px; color: var(--text); padding: 12px; font-family: inherit;
+    font-size: 13px; resize: vertical; min-height: 100px; transition: border-color .2s; }
+  textarea:focus { outline: none; border-color: var(--accent); }
+  
+  /* Controls grid */
+  .controls-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .ctrl-group label { display: block; font-size: 11px; font-weight: 600; text-transform: uppercase;
+    letter-spacing: .8px; color: var(--muted); margin-bottom: 6px; }
+  .ctrl-group select, .ctrl-group input[type=range] { width: 100%; }
+  select { background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+    color: var(--text); padding: 8px 10px; font-size: 13px; cursor: pointer; }
+  select:focus { outline: none; border-color: var(--accent); }
+  
+  .slider-wrap { display: flex; align-items: center; gap: 10px; }
+  input[type=range] { flex: 1; accent-color: var(--accent); }
+  .slider-val { font-size: 12px; color: var(--accent); font-weight: 600; min-width: 36px; text-align: right; }
+  
+  /* VFX checkboxes */
+  .vfx-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .vfx-group-label { grid-column: 1/-1; font-size: 10px; font-weight: 700; letter-spacing: 1px;
+    text-transform: uppercase; color: var(--muted); padding-top: 4px; }
+  .check-item { display: flex; align-items: center; gap: 7px; font-size: 12px; cursor: pointer; }
+  .check-item input[type=checkbox] { accent-color: var(--accent); width: 14px; height: 14px; cursor: pointer; }
+  
+  /* ---- CLIP MARKERS ---- */
+
+  /* ── Section Overrides ─────────────────────────────────── */
+  #overrides-panel { display: none; }
+  .override-timeline {
+    position: relative; height: 28px; background: rgba(255,255,255,.04);
+    border: 1px solid var(--border); border-radius: 6px; margin: 10px 0;
+    overflow: hidden;
+  }
+  .override-block {
+    position: absolute; top: 0; height: 100%;
+    background: rgba(255,165,0,.35); border-left: 2px solid orange;
+    border-right: 2px solid orange; border-radius: 3px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 9px; color: orange; font-weight: 600; overflow: hidden;
+    white-space: nowrap; cursor: default;
+  }
+  .override-card {
+    background: rgba(255,165,0,.07); border: 1px solid rgba(255,165,0,.25);
+    border-radius: 8px; padding: 10px 12px; margin-bottom: 8px;
+    display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap;
+  }
+  .override-field { display: flex; flex-direction: column; gap: 4px; }
+  .override-field label { font-size: 10px; text-transform: uppercase;
+    letter-spacing: .8px; color: var(--muted); }
+  .override-field input[type=number], .override-field select {
+    background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    border-radius: 5px; padding: 5px 8px; font-size: 12px;
+    font-family: inherit; width: 90px;
+  }
+  .override-field select { width: 160px; }
+  .override-field input[type=text] {
+    background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    border-radius: 5px; padding: 5px 8px; font-size: 12px;
+    font-family: inherit; width: 140px;
+  }
+  .override-del { background: rgba(255,80,80,.15); border: 1px solid rgba(255,80,80,.3);
+    color: #ff5050; border-radius: 5px; padding: 5px 10px; font-size: 11px;
+    cursor: pointer; align-self: flex-end; margin-left: auto; }
+  .override-del:hover { background: rgba(255,80,80,.3); }
+  .btn-add-override {
+    background: rgba(255,165,0,.12); border: 1px solid rgba(255,165,0,.35);
+    color: orange; border-radius: 6px; padding: 6px 14px; font-size: 11px;
+    font-weight: 600; cursor: pointer; margin-top: 4px;
+  }
+  .btn-add-override:hover { background: rgba(255,165,0,.25); }
+  #markers-panel { display: none; }
+  
+  .clip-marker-card { background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 14px; margin-bottom: 12px; }
+  .clip-marker-card h4 { font-size: 12px; color: var(--text); margin-bottom: 10px;
+    display: flex; align-items: center; gap: 8px; }
+  .clip-marker-card h4 .filename { color: var(--accent); font-weight: 600; 
+    max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  
+  .video-player-row { display: flex; gap: 12px; align-items: flex-start; }
+  .video-player-row video { width: 240px; height: 135px; background: #000; border-radius: 6px;
+    border: 1px solid var(--border); flex-shrink: 0; }
+  
+  .timeline-area { flex: 1; }
+  .timestamp-display { font-size: 11px; color: var(--muted); margin-bottom: 6px; }
+  
+  .timeline-track { position: relative; height: 36px; background: #1e1e26;
+    border-radius: 4px; cursor: crosshair; overflow: hidden;
+    border: 1px solid var(--border); }
+  .timeline-track .progress-bar { position: absolute; top: 0; left: 0; height: 100%;
+    background: rgba(124,92,191,.2); pointer-events: none; }
+  .timeline-track .marker-pin { position: absolute; top: 0; height: 100%; width: 3px;
+    transform: translateX(-50%); border-radius: 2px; cursor: pointer; transition: opacity .15s; }
+  .timeline-track .marker-pin:hover { opacity: .7; }
+  .timeline-track .marker-pin .pin-label { position: absolute; bottom: calc(100% + 4px);
+    left: 50%; transform: translateX(-50%); font-size: 9px; white-space: nowrap;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 3px;
+    padding: 2px 5px; pointer-events: none; display: none; }
+  .timeline-track .marker-pin:hover .pin-label { display: block; }
+  
+  .timeline-hint { font-size: 10px; color: var(--muted); margin-top: 5px; }
+  
+  /* Marker add form (inline) */
+  .marker-add-form { display: none; background: rgba(124,92,191,.08);
+    border: 1px solid var(--accent); border-radius: 6px; padding: 12px; margin-top: 10px; }
+  .marker-add-form.visible { display: block; }
+  .marker-form-row { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
+  .marker-form-field { display: flex; flex-direction: column; gap: 4px; }
+  .marker-form-field label { font-size: 10px; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); }
+  .marker-form-field select, .marker-form-field input[type=text], .marker-form-field input[type=number] {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 5px;
+    color: var(--text); padding: 5px 8px; font-size: 12px; }
+  .marker-timestamp-label { font-size: 12px; color: var(--accent); font-weight: 700; padding-bottom: 5px; }
+  
+  /* Marker list */
+  .marker-list { margin-top: 10px; }
+  .marker-item { display: flex; align-items: center; gap: 8px; padding: 5px 8px;
+    border-radius: 5px; font-size: 12px; margin-bottom: 4px; background: rgba(255,255,255,.03);
+    border: 1px solid transparent; }
+  .marker-item:hover { border-color: var(--border); }
+  .marker-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+  .marker-ts { font-weight: 600; color: var(--accent); min-width: 52px; }
+  .marker-tag { font-weight: 600; min-width: 90px; }
+  .marker-intensity { color: var(--muted); min-width: 60px; }
+  .marker-note { color: var(--muted); flex: 1; font-style: italic; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; }
+  .marker-del { background: none; border: none; color: var(--danger); cursor: pointer;
+    font-size: 14px; opacity: .6; padding: 0 2px; }
+  .marker-del:hover { opacity: 1; }
+  
+  /* Tag colors */
+  .tag-HIGH_POINT { color: var(--tag-high); }
+  .tag-ANCHOR     { color: var(--tag-anchor); }
+  .tag-ESTABLISHING { color: var(--tag-est); }
+  .tag-COMBAT     { color: var(--tag-combat); }
+  .tag-AVOID      { color: var(--tag-avoid); }
+  .tag-CUT_HERE   { color: var(--tag-cut); }
+  .bg-HIGH_POINT  { background: var(--tag-high); }
+  .bg-ANCHOR      { background: var(--tag-anchor); }
+  .bg-ESTABLISHING { background: var(--tag-est); }
+  .bg-COMBAT      { background: var(--tag-combat); }
+  .bg-AVOID       { background: var(--tag-avoid); }
+  .bg-CUT_HERE    { background: var(--tag-cut); }
+  
+  /* Buttons */
+  .btn { border: none; border-radius: 7px; padding: 8px 16px; font-size: 13px;
+    font-weight: 600; cursor: pointer; transition: opacity .15s, transform .1s; }
+  .btn:active { transform: scale(.97); }
+  .btn-primary { background: linear-gradient(135deg, var(--accent), var(--accent2));
+    color: #fff; padding: 14px 32px; font-size: 15px; width: 100%; border-radius: 10px; }
+  .btn-primary:hover { opacity: .9; }
+  .btn-sm { padding: 5px 12px; font-size: 12px; }
+  .btn-ghost { background: transparent; border: 1px solid var(--border); color: var(--text); }
+  .btn-ghost:hover { border-color: var(--accent); color: var(--accent); }
+  .btn-accent { background: rgba(124,92,191,.2); border: 1px solid var(--accent); color: var(--accent); }
+  .btn-accent:hover { background: rgba(124,92,191,.35); }
+  .btn-danger { background: rgba(207,79,79,.15); border: 1px solid var(--danger); color: var(--danger); }
+  
+  /* Status */
+  #status-box { display: none; border-radius: 8px; padding: 14px 16px; margin-top: 16px;
+    font-size: 13px; line-height: 1.6; }
+  #status-box.info    { background: rgba(74,144,217,.1); border: 1px solid rgba(74,144,217,.3); }
+  #status-box.success { background: rgba(76,175,114,.1); border: 1px solid rgba(76,175,114,.3); }
+  #status-box.error   { background: rgba(207,79,79,.1);  border: 1px solid rgba(207,79,79,.3); }
+  
+  .progress-row { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+  .progress-track { flex: 1; height: 4px; background: var(--border); border-radius: 2px; overflow: hidden; }
+  .progress-fill  { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2));
+    transition: width .4s; border-radius: 2px; }
+  
+  .divider { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
+  /* ── Presets Bar ──────────────────────────────────────────── */
+  .preset-bar { background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 16px 20px; margin-bottom: 16px; }
+  .preset-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .preset-name-input { flex: 1; min-width: 150px; background: var(--bg);
+    border: 1px solid var(--border); border-radius: 6px; color: var(--text);
+    padding: 8px 10px; font-size: 13px; font-family: inherit; }
+  .preset-name-input:focus { outline: none; border-color: var(--accent); }
+  .btn-ps { border-radius: 7px; padding: 8px 13px; font-size: 12px;
+    font-weight: 600; cursor: pointer; border: 1px solid; transition: opacity .15s; }
+  .btn-ps:hover { opacity: .8; }
+  .btn-ps-save  { background: rgba(124,92,191,.2); border-color: var(--accent); color: var(--accent); }
+  .btn-ps-export{ background: rgba(212,160,23,.12); border-color: var(--tag-anchor); color: var(--tag-anchor); }
+  .btn-ps-load  { background: rgba(76,175,114,.12); border-color: var(--success); color: var(--success);
+    position: relative; }
+  .btn-ps-load input[type=file] { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; }
+  .preset-list  { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .preset-chip  { display: inline-flex; align-items: center; background: rgba(255,255,255,.04);
+    border: 1px solid var(--border); border-radius: 20px; font-size: 12px; overflow: hidden; }
+  .preset-chip-name { padding: 5px 10px; cursor: pointer; color: var(--text); }
+  .preset-chip-name:hover { color: var(--accent); }
+  .preset-chip-btn  { padding: 5px 7px; color: var(--muted); cursor: pointer;
+    border-left: 1px solid var(--border); line-height: 1; }
+  .preset-chip-btn:hover { color: var(--accent); }
+  .preset-chip-btn.del:hover { color: var(--danger); }
+  .preset-empty { font-size: 11px; color: var(--muted); margin-top: 8px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <h1>SynesthAI ✦</h1>
+  <p class="subtitle">Audio-tactile synesthesia engine — AI-driven music video generation</p>
+
+  <!-- PRESETS -->
+  <div class="preset-bar">
+    <div class="section-title" style="margin-bottom:10px">💾 Presets</div>
+    <div class="preset-row">
+      <input type="text" class="preset-name-input" id="preset-name" placeholder="Preset name…">
+      <button class="btn-ps btn-ps-save" onclick="savePreset(event)">💾 Save</button>
+      <button class="btn-ps btn-ps-export" onclick="exportPresetJson()">⬇ Export JSON</button>
+      <label class="btn-ps btn-ps-load">📂 Load JSON
+        <input type="file" accept=".json" onchange="loadPresetFile(this)">
+      </label>
+    </div>
+    <div class="preset-list" id="preset-list"></div>
+    <div class="preset-empty" id="preset-empty">No saved presets yet — tweak your settings and hit Save.</div>
+  </div>
+
+  <!-- FILES -->
+  <div class="section">
+    <div class="section-title">📁 Source Files</div>
+    <div class="drop-row">
+      <div class="drop-zone" id="audio-drop" ondragover="handleDrag(event,this)" ondragleave="clearDrag(this)" ondrop="handleDrop(event,'audio')">
+        <input type="file" accept="audio/*" multiple onchange="addFiles('audio',this.files)">
+        <div class="drop-icon">🎵</div>
+        <div class="drop-label">Drop audio files here<br><small>or click to browse</small></div>
+        <div class="file-list" id="audio-list"></div>
+      </div>
+      <div class="drop-zone" id="video-drop" ondragover="handleDrag(event,this)" ondragleave="clearDrag(this)" ondrop="handleDrop(event,'video')">
+        <input type="file" accept="video/*" multiple onchange="addFiles('video',this.files)">
+        <div class="drop-icon">🎬</div>
+        <div class="drop-label">Drop video clips here<br><small>or click to browse</small></div>
+        <div class="file-list" id="video-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- CLIP MARKERS -->
+  <div class="section" id="markers-panel">
+    <div class="section-title">📍 Clip Markers
+      <span style="font-size:10px;color:var(--muted);text-transform:none;font-weight:400;letter-spacing:0;margin-left:4px">
+        — scrub clips and place intensity anchors to guide the AI edit
+      </span>
+    </div>
+    <div id="marker-cards"></div>
+    <div style="font-size:11px;color:var(--muted);margin-top:6px">
+      <b style="color:var(--tag-high)">HIGH POINT</b> — prioritize &nbsp;
+      <b style="color:var(--tag-anchor)">ANCHOR</b> — must include &nbsp;
+      <b style="color:var(--tag-est)">ESTABLISHING</b> — pose/intro &nbsp;
+      <b style="color:var(--tag-combat)">COMBAT</b> — action beat &nbsp;
+      <b style="color:var(--tag-cut)">CUT HERE</b> — suggested edit point &nbsp;
+      <b style="color:var(--tag-avoid)">AVOID</b> — skip this
+    </div>
+  </div>
+
+
+
+  <!-- SECTION CLIP OVERRIDES -->
+  <div class="section" id="overrides-panel">
+    <div class="section-title">🎯 Section Clip Overrides
+      <span style="font-size:10px;color:var(--muted);text-transform:none;font-weight:400;letter-spacing:0;margin-left:4px">
+        &mdash; pin specific clips to any output time range, overriding the AI choice
+      </span>
+    </div>
+    <div class="override-timeline" id="override-timeline">
+      <span id="override-timeline-empty" style="position:absolute;left:50%;transform:translateX(-50%);top:50%;transform:translate(-50%,-50%);font-size:10px;color:var(--muted)">no overrides yet</span>
+    </div>
+    <div style="font-size:10px;color:var(--muted);margin-bottom:8px">
+      Timeline represents the full output duration. Orange blocks show locked sections.
+    </div>
+    <div id="override-list"></div>
+    <button class="btn-add-override" onclick="addOverride()">+ Add Section Override</button>
+  </div>
+
+  <!-- PROMPT -->
+  <div class="section">
+    <div class="section-title">✏️ Creative Prompt</div>
+    <textarea id="prompt" placeholder="Describe the mood, narrative arc, character focus, or specific editorial intent. The more specific, the better the AI edit."></textarea>
+  </div>
+
+  <!-- CONTROLS -->
+  <div class="section">
+    <div class="section-title">⚙️ Edit Parameters</div>
+    <div class="controls-grid">
+      <div class="ctrl-group">
+        <label>Style Preset</label>
+        <select id="style_preset">
+          <option value="euphoric">Euphoric</option>
+          <option value="grimdark">Grimdark</option>
+          <option value="ethereal">Ethereal</option>
+          <option value="frenetic">Frenetic</option>
+          <option value="cinematic">Cinematic</option>
+          <option value="sultry">Sultry</option>
+          <option value="hypnotic">Hypnotic</option>
+          <option value="dreamy">Dreamy</option>
+          <option value="brutal">Brutal</option>
+        </select>
+      </div>
+      <div class="ctrl-group">
+        <label>Cut Density</label>
+        <select id="cut_density">
+          <option value="sparse">Sparse</option>
+          <option value="moderate" selected>Moderate</option>
+          <option value="dense">Dense</option>
+          <option value="frantic">Frantic</option>
+        </select>
+      </div>
+      <div class="ctrl-group">
+        <label>Chaos Factor — <span id="chaos-val">0.5</span></label>
+        <div class="slider-wrap">
+          <input type="range" id="chaos_factor" min="0" max="1" step="0.05" value="0.5" oninput="document.getElementById('chaos-val').textContent=this.value">
+        </div>
+      </div>
+      <div class="ctrl-group">
+        <label>Effect Intensity — <span id="effect-val">0.7</span></label>
+        <div class="slider-wrap">
+          <input type="range" id="effect_intensity" min="0" max="1" step="0.05" value="0.7" oninput="document.getElementById('effect-val').textContent=this.value">
+        </div>
+      </div>
+      <div class="ctrl-group">
+        <label>Linearity — <span id="linearity-val">75</span>%</label>
+        <div class="slider-wrap">
+          <input type="range" id="linearity" min="0" max="100" step="5" value="75" oninput="document.getElementById('linearity-val').textContent=this.value">
+        </div>
+      </div>
+      <div class="ctrl-group">
+        <label>Target Duration (sec)</label>
+        <select id="target_duration">
+          <option value="60">1 min</option>
+          <option value="120">2 min</option>
+          <option value="180">3 min</option>
+          <option value="240" selected>4 min</option>
+          <option value="300">5 min</option>
+          <option value="0">Full song</option>
+        </select>
+      </div>
+      <div class="ctrl-group">
+        <label>Transition Style</label>
+        <select id="transition_style">
+          <option value="cut">Cut</option>
+          <option value="dissolve" selected>Dissolve</option>
+          <option value="fadeblack">Fade to Black</option>
+          <option value="fadewhite">Fade to White</option>
+          <option value="pixelize">Pixelize</option>
+          <option value="radial">Radial</option>
+          <option value="wipeleft">Wipe Left</option>
+          <option value="wiperight">Wipe Right</option>
+          <option value="zoomin">Zoom In</option>
+          <option value="distance">Distance</option>
+          <option value="squeezeh">Squeeze H</option>
+          <option value="squeezev">Squeeze V</option>
+          <option value="circlecrop">Circle Crop</option>
+          <option value="slideleft">Slide Left</option>
+          <option value="slideright">Slide Right</option>
+          <option value="diagtl">Diagonal TL</option>
+          <option value="fadegrays">Fade Grays</option>
+        </select>
+      </div>
+      <div class="ctrl-group">
+        <label>Output Resolution</label>
+        <select id="resolution">
+          <option value="1280x720">720p</option>
+          <option value="1920x1080" selected>1080p</option>
+          <option value="3840x2160">4K</option>
+        </select>
+      </div>
+      <div class="ctrl-group">
+        <label style="display:flex;align-items:center;gap:8px">
+          <input type="checkbox" id="ensure_all_clips" style="accent-color:var(--accent);width:14px;height:14px">
+          Ensure All Clips Used
+        </label>
+        <div style="font-size:10px;color:var(--muted);margin-top:3px">Forces every uploaded clip to appear ≥1× in the edit</div>
+      </div>
+      <div class="ctrl-group">
+        <label>Global Override Cap (s)</label>
+        <div class="slider-wrap">
+          <input type="range" id="max_override_dur" min="1" max="8" step="0.5" value="3.5"
+            oninput="document.getElementById('max_override_dur_val').textContent=this.value+'s'">
+          <span class="slider-val" id="max_override_dur_val">3.5s</span>
+        </div>
+        <div style="font-size:10px;color:var(--muted);margin-top:2px">Max seconds any single override clip holds per beat slot</div>
+      </div>
+      <div class="ctrl-group">
+        <label>Speed Style</label>
+        <select id="speed_style" onchange="applySpeedStyle(this.value)">
+          <option value="normal" selected>Normal</option>
+          <option value="cinematic">Cinematic Slow-Mo</option>
+          <option value="energetic">Energetic Fast</option>
+          <option value="stutter">Stutter Heavy</option>
+          <option value="ramp">Build Ramp</option>
+        </select>
+      </div>
+    </div>
+  </div>
+
+  <!-- VFX -->
+  <div class="section">
+    <div class="section-title">🎨 VFX Pack</div>
+    <div class="vfx-grid">
+      <div class="vfx-group-label">🎨 Color Grades</div>
+      <label class="check-item"><input type="checkbox" value="lut_orange_teal" class="vfx-check"> Orange &amp; Teal</label>
+      <label class="check-item"><input type="checkbox" value="contrast_crush" class="vfx-check"> Contrast Crush</label>
+      <label class="check-item"><input type="checkbox" value="lut_horror" class="vfx-check"> Horror LUT</label>
+      <label class="check-item"><input type="checkbox" value="lut_bleach" class="vfx-check"> Bleach Bypass</label>
+      <label class="check-item"><input type="checkbox" value="lut_cold_crush" class="vfx-check"> Cold Crush</label>
+      <label class="check-item"><input type="checkbox" value="overexpose" class="vfx-check"> Overexpose</label>
+      <div class="vfx-group-label">🌫️ Atmosphere</div>
+      <label class="check-item"><input type="checkbox" value="vignette" class="vfx-check"> Vignette</label>
+      <label class="check-item"><input type="checkbox" value="bloom" class="vfx-check"> Bloom</label>
+      <label class="check-item"><input type="checkbox" value="halation" class="vfx-check"> Halation</label>
+      <label class="check-item"><input type="checkbox" value="sat_surge" class="vfx-check"> Sat Surge</label>
+      <label class="check-item"><input type="checkbox" value="desaturate" class="vfx-check"> Desaturate</label>
+      <label class="check-item"><input type="checkbox" value="motion_blur" class="vfx-check"> Motion Blur</label>
+      <div class="vfx-group-label">⚡ Digital / Glitch</div>
+      <label class="check-item"><input type="checkbox" value="chromatic_aberration" class="vfx-check"> Chromatic Aberration</label>
+      <label class="check-item"><input type="checkbox" value="glitch" class="vfx-check"> Glitch</label>
+      <label class="check-item"><input type="checkbox" value="glitch_heavy" class="vfx-check"> Heavy Glitch</label>
+      <label class="check-item"><input type="checkbox" value="scan_lines" class="vfx-check"> Scan Lines</label>
+      <label class="check-item"><input type="checkbox" value="flash" class="vfx-check"> Flash</label>
+      <label class="check-item"><input type="checkbox" value="color_warm" class="vfx-check"> Color Warm</label>
+      <div class="vfx-group-label">🤖 Cyber Pack</div>
+      <label class="check-item"><input type="checkbox" value="cyber_glitch" class="vfx-check"> Cyber Glitch</label>
+      <label class="check-item"><input type="checkbox" value="cyber_rgb" class="vfx-check"> Cyber RGB Split</label>
+      <label class="check-item"><input type="checkbox" value="cyber_scanlines" class="vfx-check"> Cyber Scanlines</label>
+      <label class="check-item"><input type="checkbox" value="cyber_neon" class="vfx-check"> Neon Burn</label>
+      <label class="check-item"><input type="checkbox" value="color_cool" class="vfx-check"> Color Cool</label>
+      <label class="check-item"><input type="checkbox" value="vignette_pulse" class="vfx-check"> Vignette Pulse</label>
+      <div class="vfx-group-label">🎭 Moody Pack</div>
+      <label class="check-item"><input type="checkbox" value="duotone" class="vfx-check"> Duotone</label>
+      <label class="check-item"><input type="checkbox" value="cross_process" class="vfx-check"> Cross Process</label>
+      <label class="check-item"><input type="checkbox" value="desaturate_pop" class="vfx-check"> Desaturate Pop</label>
+      <label class="check-item"><input type="checkbox" value="teal_shadow" class="vfx-check"> Teal Shadow</label>
+      <label class="check-item"><input type="checkbox" value="color_cool" class="vfx-check" disabled style="opacity:.4" title="Already in Cyber Pack"> Color Cool ✓</label>
+      <label class="check-item"><input type="checkbox" value="sat_surge" class="vfx-check" disabled style="opacity:.4" title="Already in Atmosphere"> Sat Surge ✓</label>
+      <div class="vfx-group-label">💨 Kinetic Pack</div>
+      <label class="check-item"><input type="checkbox" value="radial_blur" class="vfx-check"> Radial Blur</label>
+      <label class="check-item"><input type="checkbox" value="motion_smear" class="vfx-check"> Motion Smear</label>
+      <label class="check-item"><input type="checkbox" value="speed_lines" class="vfx-check"> Speed Lines</label>
+      <label class="check-item"><input type="checkbox" value="sharp_edge" class="vfx-check"> Sharp Edge</label>
+      <label class="check-item"><input type="checkbox" value="zoom_pulse" class="vfx-check"> Zoom Pulse In</label>
+      <label class="check-item"><input type="checkbox" value="zoom_pulse_out" class="vfx-check"> Zoom Pulse Out</label>
+      <div class="vfx-group-label">🚀 Speed Effects</div>
+      <label class="check-item" title="AI uses 0.25x slow-mo on emotional reveals"><input type="checkbox" value="slow_mo" class="vfx-check"> Slow Motion</label>
+      <label class="check-item" title="AI uses 3x speed on high-energy clips"><input type="checkbox" value="fast_cut" class="vfx-check"> Fast Cut</label>
+      <label class="check-item" title="AI repeats same clip at 2.5x in 0.2-0.35s bursts on bass hits"><input type="checkbox" value="stutter_cut" class="vfx-check"> Stutter Cut</label>
+      <label class="check-item" title="AI ramps from 0.5x to normal on buildups"><input type="checkbox" value="speed_ramp_up" class="vfx-check"> Speed Ramp Up</label>
+      <label class="check-item" title="AI ramps from normal to 2x on drops"><input type="checkbox" value="speed_ramp_down" class="vfx-check"> Speed Ramp Down</label>
+    </div>
+  </div>
+
+  <!-- SUBMIT -->
+  <button class="btn btn-primary" onclick="submitJob()">✦ Generate Edit</button>
+
+  <div id="status-box"></div>
+</div>
+
+<script>
+
+// ─── Preset Save / Load ──────────────────────────────────────────────────────
+const PRESET_KEY = 'synesthai_presets';
+
+/** Snapshot every saveable form field into a plain object. */
+function collectConfig(name) {
+  return {
+    name:             name || 'Untitled',
+    version:          1,
+    saved:            new Date().toISOString(),
+    prompt:           document.getElementById('prompt').value,
+    style_preset:     document.getElementById('style_preset').value,
+    cut_density:      document.getElementById('cut_density').value,
+    chaos_factor:     parseFloat(document.getElementById('chaos_factor').value),
+    effect_intensity: parseFloat(document.getElementById('effect_intensity').value),
+    linearity:        parseInt(document.getElementById('linearity').value),
+    target_duration:  document.getElementById('target_duration').value,
+    transition_style: document.getElementById('transition_style').value,
+    resolution:       document.getElementById('resolution').value,
+    vfx:              [...document.querySelectorAll('.vfx-check:checked')].map(c => c.value),
+    speed_style:      document.getElementById('speed_style').value,
+    overrides:        JSON.parse(JSON.stringify(sectionOverrides)),
+    markers:          JSON.parse(JSON.stringify(markerData)),
+  };
+}
+
+/** Restore all form fields from a saved config object. */
+function applyConfig(cfg) {
+  if (!cfg || cfg.version !== 1) { alert('Invalid or incompatible preset (version mismatch).'); return; }
+  const set = (id, val) => { const el = document.getElementById(id); if (el != null) el.value = val; };
+  set('prompt',           cfg.prompt || '');
+  set('style_preset',     cfg.style_preset);
+  set('cut_density',      cfg.cut_density);
+  set('chaos_factor',     cfg.chaos_factor);
+  set('effect_intensity', cfg.effect_intensity);
+  set('linearity',        cfg.linearity);
+  set('target_duration',  cfg.target_duration);
+  set('transition_style', cfg.transition_style);
+  set('resolution',       cfg.resolution);
+  set('speed_style',      cfg.speed_style || 'normal');
+  // Sync slider display labels
+  const cv = document.getElementById('chaos-val');    if (cv)  cv.textContent  = cfg.chaos_factor;
+  const ev = document.getElementById('effect-val');   if (ev)  ev.textContent  = cfg.effect_intensity;
+  const lv = document.getElementById('linearity-val');if (lv)  lv.textContent  = cfg.linearity;
+  // VFX checkboxes
+  document.querySelectorAll('.vfx-check').forEach(c => { c.checked = (cfg.vfx || []).includes(c.value); });
+  // Section overrides (overwrite in-place so existing refs stay valid)
+  sectionOverrides.length = 0;
+  (cfg.overrides || []).forEach(o => sectionOverrides.push(o));
+  if (sectionOverrides.length > 0) showOverridePanel(); else renderOverrideList();
+  // Markers (numeric data only — File objects can't be serialised, but positions/tags are kept)
+  Object.keys(markerData).forEach(k => delete markerData[k]);
+  Object.assign(markerData, JSON.parse(JSON.stringify(cfg.markers || {})));
+}
+
+/** Save current settings as a named preset to localStorage. */
+function savePreset(event) {
+  const name = document.getElementById('preset-name').value.trim() || 'Untitled';
+  const cfg  = collectConfig(name);
+  const presets = JSON.parse(localStorage.getItem(PRESET_KEY) || '[]');
+  const idx = presets.findIndex(p => p.name === name);
+  if (idx !== -1) presets[idx] = cfg; else presets.unshift(cfg);
+  localStorage.setItem(PRESET_KEY, JSON.stringify(presets));
+  renderPresets();
+  // Brief button feedback
+  const btn = event && event.currentTarget;
+  if (btn) { const orig = btn.textContent; btn.textContent = '✓ Saved!'; setTimeout(() => btn.textContent = orig, 1500); }
+}
+
+/** Load a named preset from localStorage and apply it. */
+function loadPreset(name) {
+  const presets = JSON.parse(localStorage.getItem(PRESET_KEY) || '[]');
+  const cfg = presets.find(p => p.name === name);
+  if (!cfg) return;
+  applyConfig(cfg);
+  document.getElementById('preset-name').value = name;
+}
+
+/** Remove a preset from localStorage. */
+function deletePreset(name) {
+  const presets = JSON.parse(localStorage.getItem(PRESET_KEY) || '[]').filter(p => p.name !== name);
+  localStorage.setItem(PRESET_KEY, JSON.stringify(presets));
+  renderPresets();
+}
+
+/** Export the CURRENT form state (not a saved preset) as a JSON file download. */
+function exportPresetJson() {
+  const name = document.getElementById('preset-name').value.trim() || 'synesthai-preset';
+  const cfg  = collectConfig(name);
+  const blob = new Blob([JSON.stringify(cfg, null, 2)], { type: 'application/json' });
+  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob),
+    download: name.replace(/[^a-z0-9_-]/gi, '_') + '.json' });
+  a.click(); URL.revokeObjectURL(a.href);
+}
+
+/** Export a single saved preset chip as a JSON file download. */
+function exportSinglePreset(name) {
+  const presets = JSON.parse(localStorage.getItem(PRESET_KEY) || '[]');
+  const cfg = presets.find(p => p.name === name);
+  if (!cfg) return;
+  const blob = new Blob([JSON.stringify(cfg, null, 2)], { type: 'application/json' });
+  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob),
+    download: name.replace(/[^a-z0-9_-]/gi, '_') + '.json' });
+  a.click(); URL.revokeObjectURL(a.href);
+}
+
+/** Load settings from a .json preset file chosen by the user. */
+function loadPresetFile(input) {
+  const file = input.files[0]; if (!file) return;
+  const reader = new FileReader();
+  reader.onload = e => {
+    try {
+      const cfg = JSON.parse(e.target.result);
+      applyConfig(cfg);
+      document.getElementById('preset-name').value = cfg.name || 'Imported';
+      // Also persist to localStorage so it appears in the chip list
+      const presets = JSON.parse(localStorage.getItem(PRESET_KEY) || '[]');
+      const idx = presets.findIndex(p => p.name === cfg.name);
+      if (idx !== -1) presets[idx] = cfg; else presets.unshift(cfg);
+      localStorage.setItem(PRESET_KEY, JSON.stringify(presets));
+      renderPresets();
+    } catch (err) { alert('Could not parse preset file: ' + err.message); }
+  };
+  reader.readAsText(file);
+  input.value = ''; // reset so same file can be re-loaded
+}
+
+/** Render the row of saved preset chips using DOM (avoids all escaping issues). */
+function renderPresets() {
+  const list  = document.getElementById('preset-list');
+  const empty = document.getElementById('preset-empty');
+  const presets = JSON.parse(localStorage.getItem(PRESET_KEY) || '[]');
+  empty.style.display = presets.length === 0 ? 'block' : 'none';
+  list.innerHTML = '';
+  presets.forEach(p => {
+    const ts = p.saved ? ' · ' + new Date(p.saved).toLocaleDateString() : '';
+    const chip = document.createElement('div');
+    chip.className = 'preset-chip';
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'preset-chip-name';
+    nameSpan.textContent = p.name;
+    nameSpan.title = 'Load' + ts;
+    nameSpan.onclick = () => loadPreset(p.name);
+    const exportSpan = document.createElement('span');
+    exportSpan.className = 'preset-chip-btn';
+    exportSpan.textContent = '\u2b07';
+    exportSpan.title = 'Export JSON';
+    exportSpan.onclick = () => exportSinglePreset(p.name);
+    const delSpan = document.createElement('span');
+    delSpan.className = 'preset-chip-btn del';
+    delSpan.textContent = '\u2715';
+    delSpan.title = 'Delete';
+    delSpan.onclick = () => deletePreset(p.name);
+    chip.append(nameSpan, exportSpan, delSpan);
+    list.appendChild(chip);
+  });
+}
+
+// Render saved presets on page load
+document.addEventListener('DOMContentLoaded', renderPresets);
+
+// ─── State ───────────────────────────────────────────────────────────────────
+const audioFiles = [];
+const sectionOverrides = [];  // {audioStart, audioEnd, sourceFile, clipStart, note}
+let audioDurationHint = 0;    // detected from audio file for timeline scaling
+const videoFiles = [];
+const markerData = {};        // { filename -> [{timestamp,duration,tag,intensity,note}] }
+const markerFormState = {};   // { filename -> {pendingTs} }
+
+// ─── File Handling ─────────────────────────────────────────���──────────────────
+function handleDrag(e, el) { e.preventDefault(); el.classList.add('drag-over'); }
+function clearDrag(el) { el.classList.remove('drag-over'); }
+function handleDrop(e, type) {
+  e.preventDefault();
+  clearDrag(document.getElementById(type + '-drop'));
+  addFiles(type, e.dataTransfer.files);
+}
+
+function addFiles(type, files) {
+  const arr = type === 'audio' ? audioFiles : videoFiles;
+  Array.from(files).forEach(f => {
+    if (!arr.find(x => x.name === f.name)) {
+      arr.push(f);
+      if (type === 'video') addMarkerCard(f);
+    }
+  });
+  renderFileList(type);
+}
+
+function removeFile(type, name) {
+  const arr = type === 'audio' ? audioFiles : videoFiles;
+  const idx = arr.findIndex(f => f.name === name);
+  if (idx !== -1) arr.splice(idx, 1);
+  if (type === 'video') removeMarkerCard(name);
+  renderFileList(type);
+}
+
+function renderFileList(type) {
+  const arr = type === 'audio' ? audioFiles : videoFiles;
+  const el = document.getElementById(type + '-list');
+  el.innerHTML = arr.map(f => `
+    <div class="file-chip">
+      ${type === 'audio' ? '🎵' : '🎬'} ${f.name.length > 22 ? f.name.slice(0,22)+'…' : f.name}
+      <button onclick="removeFile('${type}','${f.name}')" title="Remove">✕</button>
+    </div>`).join('');
+}
+
+// ─── Marker Panel ─────────────────────────────────────────────────────────────
+const TAG_COLORS = {
+  HIGH_POINT: 'var(--tag-high)', ANCHOR: 'var(--tag-anchor)',
+  ESTABLISHING: 'var(--tag-est)', COMBAT: 'var(--tag-combat)',
+  AVOID: 'var(--tag-avoid)', CUT_HERE: 'var(--tag-cut)'
+};
+
+function addMarkerCard(file) {
+  markerData[file.name] = markerData[file.name] || [];
+  markerFormState[file.name] = { pendingTs: null };
+  const panel = document.getElementById('markers-panel');
+  panel.style.display = 'block';
+  showOverridePanel();  // also show override panel for videos
+  const container = document.getElementById('marker-cards');
+  const cardId = 'mc-' + file.name.replace(/[^a-z0-9]/gi, '_');
+  if (document.getElementById(cardId)) return;
+  const objUrl = URL.createObjectURL(file);
+
+  const card = document.createElement('div');
+  card.className = 'clip-marker-card';
+  card.id = cardId;
+  card.innerHTML = `
+    <h4>📎 <span class="filename">${file.name}</span></h4>
+    <div class="video-player-row">
+      <video id="vid-${cardId}" src="${objUrl}" controls preload="metadata"
+        ontimeupdate="updateTimeline('${cardId}','${file.name}')"
+        style="width:240px;height:135px"></video>
+      <div class="timeline-area">
+        <div class="timestamp-display" id="ts-${cardId}">0:00.0 / —</div>
+        <div class="timeline-track" id="track-${cardId}"
+          onclick="handleTrackClick(event,'${cardId}','${file.name}')"
+          title="Click to place a marker at this position">
+          <div class="progress-bar" id="prog-${cardId}" style="width:0%"></div>
+        </div>
+        <div class="timeline-hint">Click the bar to place a marker · Play/scrub the video to navigate</div>
+        <div class="marker-add-form" id="form-${cardId}">
+          <div class="marker-timestamp-label" id="form-ts-${cardId}">@ 0:00.0</div>
+          <div class="marker-form-row">
+            <div class="marker-form-field">
+              <label>Tag</label>
+              <select id="ftag-${cardId}" onchange="updateIntensityVis('${cardId}')">
+                <option value="HIGH_POINT">🔥 HIGH POINT</option>
+                <option value="ANCHOR">⚓ ANCHOR</option>
+                <option value="ESTABLISHING">🎭 ESTABLISHING</option>
+                <option value="COMBAT">⚔️ COMBAT</option>
+                <option value="CUT_HERE">✂️ CUT HERE</option>
+                <option value="AVOID">🚫 AVOID</option>
+              </select>
+            </div>
+            <div class="marker-form-field" id="int-wrap-${cardId}">
+              <label>Intensity (1–5)</label>
+              <input type="number" id="fint-${cardId}" min="1" max="5" value="3" style="width:60px">
+            </div>
+            <div class="marker-form-field" style="flex:1">
+              <label>Note (optional)</label>
+              <input type="text" id="fnote-${cardId}" placeholder="e.g. Kazuya red eye">
+            </div>
+            <div class="marker-form-field">
+              <label>&nbsp;</label>
+              <div style="display:flex;gap:6px">
+                <button class="btn btn-sm btn-accent" onclick="confirmMarker('${cardId}','${file.name}')">Add</button>
+                <button class="btn btn-sm btn-ghost" onclick="cancelMarker('${cardId}')">Cancel</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="marker-list" id="mlist-${cardId}"></div>
+      </div>
+    </div>`;
+  container.appendChild(card);
+
+  // Load duration when metadata ready
+  document.getElementById('vid-' + cardId).addEventListener('loadedmetadata', function() {
+    updateTimeline(cardId, file.name);
+  });
+}
+
+function removeMarkerCard(filename) {
+  const cardId = 'mc-' + filename.replace(/[^a-z0-9]/gi, '_');
+  const el = document.getElementById(cardId);
+  if (el) el.remove();
+  delete markerData[filename];
+  delete markerFormState[filename];
+  if (Object.keys(markerData).length === 0)
+    document.getElementById('markers-panel').style.display = 'none';
+}
+
+function updateTimeline(cardId, filename) {
+  const vid = document.getElementById('vid-' + cardId);
+  if (!vid || !vid.duration) return;
+  const pct = (vid.currentTime / vid.duration) * 100;
+  const prog = document.getElementById('prog-' + cardId);
+  if (prog) prog.style.width = pct + '%';
+  const ts = document.getElementById('ts-' + cardId);
+  if (ts) ts.textContent = fmtTime(vid.currentTime) + ' / ' + fmtTime(vid.duration);
+}
+
+function handleTrackClick(e, cardId, filename) {
+  const vid = document.getElementById('vid-' + cardId);
+  if (!vid || !vid.duration) return;
+  const rect = e.currentTarget.getBoundingClientRect();
+  const pct  = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  const ts   = pct * vid.duration;
+  vid.currentTime = ts;
+  markerFormState[filename].pendingTs = ts;
+  const form = document.getElementById('form-' + cardId);
+  form.classList.add('visible');
+  document.getElementById('form-ts-' + cardId).textContent = '@ ' + fmtTime(ts);
+  updateIntensityVis(cardId);
+}
+
+function updateIntensityVis(cardId) {
+  const tag = document.getElementById('ftag-' + cardId).value;
+  const wrap = document.getElementById('int-wrap-' + cardId);
+  wrap.style.display = ['HIGH_POINT','COMBAT','ANCHOR'].includes(tag) ? '' : 'none';
+}
+
+function confirmMarker(cardId, filename) {
+  const ts       = markerFormState[filename].pendingTs;
+  const tag      = document.getElementById('ftag-' + cardId).value;
+  const intensity= parseInt(document.getElementById('fint-' + cardId).value) || 3;
+  const note     = document.getElementById('fnote-' + cardId).value.trim();
+  if (ts === null) return;
+  markerData[filename] = markerData[filename] || [];
+  markerData[filename].push({ timestamp: parseFloat(ts.toFixed(2)), duration: 3.0, tag, intensity, note });
+  markerData[filename].sort((a,b) => a.timestamp - b.timestamp);
+  renderMarkers(cardId, filename);
+  document.getElementById('form-' + cardId).classList.remove('visible');
+  document.getElementById('fnote-' + cardId).value = '';
+  markerFormState[filename].pendingTs = null;
+}
+
+function cancelMarker(cardId) {
+  document.getElementById('form-' + cardId).classList.remove('visible');
+}
+
+function deleteMarker(filename, idx) {
+  markerData[filename].splice(idx, 1);
+  const cardId = 'mc-' + filename.replace(/[^a-z0-9]/gi, '_');
+  renderMarkers(cardId, filename);
+}
+
+function renderMarkers(cardId, filename) {
+  const list  = document.getElementById('mlist-' + cardId);
+  const track = document.getElementById('track-' + cardId);
+  const vid   = document.getElementById('vid-' + cardId);
+  const dur   = vid && vid.duration ? vid.duration : 1;
+  const markers = markerData[filename] || [];
+
+  // Clear old pins from track
+  track.querySelectorAll('.marker-pin').forEach(p => p.remove());
+
+  // Render list
+  list.innerHTML = markers.length === 0
+    ? `<div style="font-size:11px;color:var(--muted);margin-top:6px">No markers yet — click the timeline to add one.</div>`
+    : markers.map((m,i) => `
+      <div class="marker-item">
+        <div class="marker-dot bg-${m.tag}"></div>
+        <span class="marker-ts">${fmtTime(m.timestamp)}</span>
+        <span class="marker-tag tag-${m.tag}">${m.tag.replace('_',' ')}</span>
+        ${['HIGH_POINT','COMBAT','ANCHOR'].includes(m.tag) ? `<span class="marker-intensity">Lv ${m.intensity}/5</span>` : '<span class="marker-intensity"></span>'}
+        <span class="marker-note">${m.note || ''}</span>
+        <button class="marker-del" onclick="deleteMarker('${filename}',${i})" title="Remove">✕</button>
+      </div>`).join('');
+
+  // Render pins on timeline
+  markers.forEach(m => {
+    const pin = document.createElement('div');
+    pin.className = 'marker-pin';
+    pin.style.left = ((m.timestamp / dur) * 100) + '%';
+    pin.style.background = TAG_COLORS[m.tag] || '#888';
+    pin.innerHTML = `<div class="pin-label">${fmtTime(m.timestamp)} · ${m.tag.replace('_',' ')}</div>`;
+    track.appendChild(pin);
+  });
+}
+
+// ─── Job Submission ────────────────────────────────────────────────────────────
+
+// ─── Section Overrides ─────────────────────���──────────────────────────────────
+
+function showOverridePanel() {
+  document.getElementById('overrides-panel').style.display = 'block';
+  renderOverrideList();
+}
+
+function updateAudioDuration(file) {
+  // Probe audio duration client-side for timeline scaling
+  const url = URL.createObjectURL(file);
+  const a = new Audio(url);
+  a.addEventListener('loadedmetadata', () => {
+    audioDurationHint = a.duration || 0;
+    URL.revokeObjectURL(url);
+    renderOverrideTimeline();
+  });
+}
+
+function overrideClipOptions() {
+  if (videoFiles.length === 0) return '<option value="">— upload video clips first —</option>';
+  return videoFiles.map(f => `<option value="${f.name}">${f.name}</option>`).join('');
+}
+
+function addOverride() {
+  sectionOverrides.push({ audioStart: 0, audioEnd: 10, sourceFile: '', clipStart: 0, note: '', maxDuration: 3.5 });
+  renderOverrideList();
+}
+
+function removeOverride(idx) {
+  sectionOverrides.splice(idx, 1);
+  renderOverrideList();
+}
+
+function updateOverride(idx, field, value) {
+  sectionOverrides[idx][field] = value;
+  renderOverrideTimeline();
+}
+
+function renderOverrideList() {
+  const list = document.getElementById('override-list');
+  list.innerHTML = sectionOverrides.map((ov, idx) => `
+    <div class="override-card" id="ov-card-${idx}">
+      <div class="override-field">
+        <label>Output Start (sec)</label>
+        <input type="number" min="0" step="0.1" value="${ov.audioStart}"
+          oninput="updateOverride(${idx},'audioStart',+this.value)">
+      </div>
+      <div class="override-field">
+        <label>Output End (sec)</label>
+        <input type="number" min="0" step="0.1" value="${ov.audioEnd}"
+          oninput="updateOverride(${idx},'audioEnd',+this.value)">
+      </div>
+      <div class="override-field">
+        <label>Use Clip</label>
+        <select onchange="updateOverride(${idx},'sourceFile',this.value)">
+          <option value="">— pick a clip —</option>
+          ${videoFiles.map(f => `<option value="${f.name}" ${ov.sourceFile===f.name?'selected':''}>${f.name}</option>`).join('')}
+        </select>
+      </div>
+      <div class="override-field">
+        <label>Clip Offset (sec)</label>
+        <input type="number" min="0" step="0.1" value="${ov.clipStart}"
+          oninput="updateOverride(${idx},'clipStart',+this.value)"
+          title="Start this many seconds into the chosen clip">
+      </div>
+      <div class="override-field">
+        <label>Max Dur (s) <span style="color:var(--muted);font-weight:400">↓ cap</span></label>
+        <input type="number" min="0.5" max="8" step="0.5" value="${ov.maxDuration || 3.5}"
+          oninput="updateOverride(${idx},'maxDuration',+this.value)"
+          title="Cap this override clip to N seconds per beat slot. Long slots split: override plays cap, then LLM clip fills the rest." style="width:70px">
+      </div>
+      <div class="override-field" style="flex:1;min-width:160px">
+        <label>Context Note <span style="color:var(--muted);font-weight:400">→ LLM hint</span></label>
+        <input type="text" value="${ov.note}" placeholder="e.g. hero entrance — dramatic"
+          oninput="updateOverride(${idx},'note',this.value)" style="width:100%">
+      </div>
+      <button class="override-del" onclick="removeOverride(${idx})">✕ Remove</button>
+    </div>`).join('');
+  renderOverrideTimeline();
+}
+
+function renderOverrideTimeline() {
+  const tl = document.getElementById('override-timeline');
+  const empty = document.getElementById('override-timeline-empty');
+  // Remove old blocks
+  [...tl.querySelectorAll('.override-block')].forEach(b => b.remove());
+  if (sectionOverrides.length === 0) {
+    empty.style.display = 'block'; return;
+  }
+  empty.style.display = 'none';
+  const totalDur = audioDurationHint || Math.max(...sectionOverrides.map(o => o.audioEnd), 60);
+  sectionOverrides.forEach(ov => {
+    if (ov.audioEnd <= ov.audioStart || !ov.sourceFile) return;
+    const leftPct  = (ov.audioStart / totalDur) * 100;
+    const widthPct = ((ov.audioEnd - ov.audioStart) / totalDur) * 100;
+    const block = document.createElement('div');
+    block.className = 'override-block';
+    block.style.left  = leftPct  + '%';
+    block.style.width = widthPct + '%';
+    block.title = `${ov.sourceFile} @ ${ov.audioStart}s–${ov.audioEnd}s`;
+    block.textContent = ov.sourceFile.replace(/\.[^.]+$/, '').slice(0, 12);
+    tl.appendChild(block);
+  });
+}
+
+async function submitJob() {
+  const form = new FormData();
+
+  if (audioFiles.length === 0 || videoFiles.length === 0) {
+    showStatus('Please add at least one audio and one video file.', 'error'); return;
+  }
+  audioFiles.forEach(f => form.append('audio_files', f));
+  videoFiles.forEach(f => form.append('video_files', f));
+
+  form.append('user_prompt',      document.getElementById('prompt').value);
+  form.append('style_preset',     document.getElementById('style_preset').value);
+  form.append('cut_density',      document.getElementById('cut_density').value);
+  form.append('chaos_factor',     document.getElementById('chaos_factor').value);
+  form.append('effect_intensity', document.getElementById('effect_intensity').value);
+  form.append('linearity',        document.getElementById('linearity').value);
+  form.append('target_duration',  document.getElementById('target_duration').value);
+  form.append('transition_style', document.getElementById('transition_style').value);
+  form.append('resolution',       document.getElementById('resolution').value);
+  form.append('fps',              '24');
+  form.append('ensure_all_clips', document.getElementById('ensure_all_clips').checked ? '1' : '');
+  form.append('max_override_dur', document.getElementById('max_override_dur').value || '3.5');
+
+  const vfxSelected = [...document.querySelectorAll('.vfx-check:checked')].map(c => c.value);
+  form.append('vfx_pack', vfxSelected.join(','));
+
+  // Append speed style hint to user prompt
+  const speedStyle = document.getElementById('speed_style').value;
+  const speedHints = {
+    cinematic: 'Speed style: Use slow-motion (playback_speed 0.25–0.5) on emotional peaks and key reveals.',
+    energetic:  'Speed style: Prefer fast playback (playback_speed 1.5–3.0) on high-energy sections.',
+    stutter:    'Speed style: Use stutter cut pattern (playback_speed 2.5, duration 0.2–0.35s, same clip_id × 3–5) on sub_bass_hits.',
+    ramp:       'Speed style: Build from slow (playback_speed 0.5) in the intro to fast (2.0) at the climax, then return slow for outro.'
+  };
+  if (speedHints[speedStyle]) {
+    const existing = form.get('user_prompt') || '';
+    form.set('user_prompt', (existing ? existing + ' ' : '') + speedHints[speedStyle]);
+  }
+
+  // Collect all marker data across clips
+  const allMarkers = [];
+  Object.entries(markerData).forEach(([filename, marks]) => {
+    marks.forEach(m => allMarkers.push({ filename, ...m }));
+  });
+  if (allMarkers.length > 0)
+    form.append('clip_markers', JSON.stringify(allMarkers));
+
+  // Section clip overrides (v8)
+  const validOverrides = sectionOverrides.filter(o => o.sourceFile && o.audioEnd > o.audioStart);
+  if (validOverrides.length > 0) {
+    const overridePayload = validOverrides.map(o => ({
+      audio_start:   o.audioStart,
+      audio_end:     o.audioEnd,
+      source_file:   o.sourceFile,
+      clip_start:    o.clipStart,
+      note:          o.note,
+      max_duration:  o.maxDuration || 3.5,
+    }));
+    form.append('clip_overrides', JSON.stringify(overridePayload));
+  }
+
+  showStatus('Submitting job…', 'info');
+
+  try {
+    const res  = await fetch('/jobs', { method: 'POST', body: form });
+    const data = await res.json();
+    if (!res.ok) { showStatus('Error: ' + (data.detail || res.statusText), 'error'); return; }
+    const jobId = data.job_id;
+    showStatus(`Job <b>${jobId}</b> submitted. Processing…`, 'info', true);
+    pollJob(jobId);
+  } catch(e) { showStatus('Network error: ' + e.message, 'error'); }
+}
+
+async function pollJob(jobId) {
+  const interval = setInterval(async () => {
+    try {
+      const res  = await fetch('/jobs/' + jobId);
+      const data = await res.json();
+      const st   = data.status;
+      if (st === 'done') {
+        clearInterval(interval);
+        showStatus(`✅ Done! <a href="/jobs/${jobId}/download" style="color:var(--accent)" download>Download video</a>`, 'success');
+      } else if (st === 'failed') {
+        clearInterval(interval);
+        showStatus('❌ Pipeline failed: ' + (data.error || 'unknown error'), 'error');
+      } else {
+        showStatus(`⏳ Status: <b>${st}</b> — Job <b>${jobId}</b>`, 'info', true);
+      }
+    } catch(e) { /* keep polling */ }
+  }, 3000);
+}
+
+function showStatus(html, type, progress) {
+  const box = document.getElementById('status-box');
+  box.style.display = 'block';
+  box.className = type;
+  box.innerHTML = html + (progress ? `
+    <div class="progress-row">
+      <div class="progress-track"><div class="progress-fill" style="width:100%;animation:pulse 2s infinite"></div></div>
+    </div>` : '');
+}
+
+// ─── Speed Style Auto-Check ──────────────────────────────────────────────────
+const SPEED_STYLE_EFFECTS = {
+  normal:    [],
+  cinematic: ['slow_mo', 'motion_blur'],
+  energetic: ['fast_cut', 'speed_ramp_down', 'zoom_pulse'],
+  stutter:   ['stutter_cut', 'flash', 'zoom_pulse'],
+  ramp:      ['speed_ramp_up', 'speed_ramp_down', 'motion_blur'],
+};
+
+function applySpeedStyle(style) {
+  // Clear all speed effects first
+  const allSpeed = ['slow_mo','fast_cut','stutter_cut','speed_ramp_up','speed_ramp_down'];
+  allSpeed.forEach(name => {
+    const cb = document.querySelector(`.vfx-check[value="${name}"]:not([disabled])`);
+    if (cb) cb.checked = false;
+  });
+  // Auto-check effects for chosen style
+  (SPEED_STYLE_EFFECTS[style] || []).forEach(name => {
+    const cb = document.querySelector(`.vfx-check[value="${name}"]:not([disabled])`);
+    if (cb) cb.checked = true;
+  });
+}
+
+// ─── Utils ────────────────────────────────────────────────────────────────────
+function fmtTime(s) {
+  if (!s && s !== 0) return '—';
+  const m = Math.floor(s / 60);
+  const sec = (s % 60).toFixed(1).padStart(4,'0');
+  return `${m}:${sec}`;
+}
+</script>
+
+<style>
+@keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.5} }
+</style>
+</body>
+</html>
